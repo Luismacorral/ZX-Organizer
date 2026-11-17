@@ -5,8 +5,25 @@ cd /d "%~dp0"
 echo.
 echo  === Guardar ZX Organizer en GitHub ===
 echo.
+
+rem --- Encontrar Git aunque Windows no lo tenga en el PATH ---
+where git >nul 2>nul
+if not errorlevel 1 goto hay_git
+if exist "%ProgramFiles%\Git\cmd\git.exe" set "PATH=%ProgramFiles%\Git\cmd;%PATH%"
+if exist "%LocalAppData%\Programs\Git\cmd\git.exe" set "PATH=%LocalAppData%\Programs\Git\cmd;%PATH%"
 where git >nul 2>nul
 if errorlevel 1 goto singit
+:hay_git
+
+rem --- Primera vez: permitir esta carpeta y poner el nombre de autor ---
+set "CARPETA=%CD:\=/%"
+git config --global --get-all safe.directory 2>nul | findstr /I /X /C:"%CARPETA%" >nul
+if errorlevel 1 git config --global --add safe.directory "%CARPETA%"
+git config user.name >nul 2>nul
+if errorlevel 1 for /f "delims=" %%n in ('git log -1 "--format=%%an"') do git config user.name "%%n"
+git config user.email >nul 2>nul
+if errorlevel 1 for /f "delims=" %%e in ('git log -1 "--format=%%ae"') do git config user.email "%%e"
+
 for /f "delims=" %%b in ('git rev-parse --abbrev-ref HEAD') do set "RAMA=%%b"
 if /I not "%RAMA%"=="main" goto otrarama
 
@@ -37,9 +54,10 @@ echo Listo: GitHub tiene la ultima version.
 goto fin
 
 :singit
-echo Git no esta instalado en este ordenador.
-echo Descargalo de https://git-scm.com/download/win , instalalo con las opciones
-echo por defecto y vuelve a ejecutar este archivo.
+echo No encuentro Git en este ordenador.
+echo Si acabas de instalarlo, cierra esta ventana y vuelve a abrir este archivo.
+echo Si sigue sin encontrarlo, descargalo de https://git-scm.com/download/win
+echo e instalalo con las opciones por defecto.
 goto fin
 
 :otrarama
@@ -48,13 +66,14 @@ echo Pidele ayuda a Claude.
 goto fin
 
 :errorcommit
-echo No se han podido guardar los cambios. Pidele ayuda a Claude.
+echo No se han podido guardar los cambios. Copia lo que sale arriba y pasaselo a Claude.
 goto fin
 
 :errorpush
 echo.
 echo No se ha podido subir a GitHub. Si es la primera vez, puede que se abra una
 echo ventana para iniciar sesion en GitHub: hazlo y vuelve a ejecutar este archivo.
+echo Si no se abre nada, copia lo que sale arriba y pasaselo a Claude.
 
 :fin
 echo.
