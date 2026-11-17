@@ -1,0 +1,51 @@
+Reparto de rangos de TS (01 AÑOS / 2026)
+========================================
+
+Problema: en TS, 01 AÑOS\1994-20XX HOMEBREW\2020-2029\2026\TAPs\ tenía solo
+dos rangos, [123-L] y [M-Z], y los dos se habían pasado del máximo de archivos.
+
+Solución: repartir_rangos_TS_2026.bat
+  1. Cuenta los archivos reales de cada letra.
+  2. Lo reparte en 4 rangos lo más igualados posible (máximo de TS: 255
+     archivos por carpeta). Los cortes son siempre en letras completas,
+     p. ej. [123-C] [D-K] [L-R] [S-Z]. Avisa si alguno se acerca a 255.
+  3. Te enseña la propuesta SIN mover nada y te pregunta (S/N).
+  4. Si dices S: crea las carpetas nuevas y mueve los archivos en LOCAL y en
+     los dos NAS (los mismos que usa la aplicación). Las carpetas viejas
+     quedan vacías y se borran. [READY64] no se toca.
+  5. Deja un registro de cada movimiento en TEMP:
+     REPARTO_RANGOS_TS_2026_<fecha>.txt
+
+Antes de ejecutarlo: cierra la ventana negra del backend (para que no haya
+copias a la vez) y asegúrate de que los NAS están accesibles.
+
+Aplicación: no necesita cambios. Para 01 AÑOS de TS ya elige el rango
+leyendo las carpetas que existan y mirando la primera letra del título, así
+que en cuanto existen [123-C], [D-H]... los usa. Comprobado:
+  Digger ZX -> [D-H], Goonies, The -> [D-H], Ice Climber -> [I-O],
+  Polaris -> [P-S], Tome of the Dead -> [T-Z].
+Solo afecta al año y la colección donde se hace el reparto (2026, TS): los
+demás años siguen con sus rangos.
+
+Opciones (ejecutando el .py a mano desde backend con el entorno activado):
+  python repartir_rangos_ts.py --rangos 4          número de rangos
+  python repartir_rangos_ts.py --max 255           máximo por carpeta
+  python repartir_rangos_ts.py --tipo TZXs         otro tipo
+  python repartir_rangos_ts.py --anio 2027         otro año (cuando haga falta)
+  (añade --aplicar para hacerlo de verdad)
+
+
+Carpetas de selecciones (IA, AGD...)
+------------------------------------
+repartir_rangos_TS_IA_AGD.bat hace lo mismo con
+  04 SELECCIONES\_MOTORES & IA\IA    (258 archivos -> [123-G] 90, [H-P] 81, [Q-Z] 87)
+  04 SELECCIONES\_MOTORES & IA\AGD   (497 archivos -> [123-D] 171, [E-N] 158, [O-Z] 168)
+Los archivos sueltos pasan a 3 carpetas de rango. DISCOS no se toca.
+Solo en TS (FE no tiene límite). Primero simula y pregunta (S/N).
+
+Para cualquier otra carpeta de TS que se pase de 255:
+  python repartir_rangos_ts.py --carpeta "04 SELECCIONES/LO QUE SEA" --rangos 2
+  (añade --aplicar para hacerlo de verdad)
+
+Después del reparto, Copia rápida vuelve a leer las carpetas sola al
+arrancar, y coloca cada juego nuevo en su rango ([123-G], [H-P]...).

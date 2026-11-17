@@ -3,6 +3,7 @@ import re
 from pathlib import Path
 from typing import Dict, List, Any, Optional
 from collections import defaultdict
+from datetime import datetime
 import shutil
 
 class DirectoryScanner:
@@ -15,6 +16,7 @@ class DirectoryScanner:
     COMMON_EXTENSIONS = {'.pdf', '.jpg', '.jpeg', '.png', '.gif', '.bmp', '.txt', '.doc', '.docx', '.xls', '.xlsx', '.7z', '.rar', '.tar', '.gz'}
     ALL_DISPLAYABLE = VALID_EXTENSIONS | COMMON_EXTENSIONS
     
+    # Para TS - nombres con 's' al final
     FILE_TYPES = {
         '.tap': 'TAPs',
         '.tzx': 'TZXs',
@@ -28,17 +30,62 @@ class DirectoryScanner:
         '.zip': 'OTROS'
     }
     
+    # Para FE - nombres exactos de carpeta (sin 's', sin agrupar discos)
+    FILE_TYPES_FE = {
+        '.tap': 'TAP',
+        '.tzx': 'TZX',
+        '.z80': 'Z80',
+        '.sna': 'SNA',
+        '.dsk': 'DSK',
+        '.trd': 'TRD',
+        '.scl': 'SCL',
+        '.rom': 'ROM',
+        '.img': 'OTROS',
+        '.zip': 'OTROS',
+    }
+
+    # Virtual roots for Multicopia (to expose multiple base destinations)
+    VROOT_FE = "__VROOT_FE__"
+    VROOT_TS = "__VROOT_TS__"
+
     def __init__(self, config: Dict[str, str]):
         self.config = config
+
+    def _configured_version(self) -> str:
+        return str(self.config.get('VERSION') or '').strip()
+
+    def _configured_root(self) -> str:
+        return str(self.config.get('ROOT_PATH') or r'C:\ZX\TOSEC').rstrip('\\/')
+
+    def _configured_fe_path(self) -> str:
+        configured = str(self.config.get('FE_PATH') or '').strip()
+        if configured:
+            return configured
+        ver = self._configured_version()
+        return os.path.join(self._configured_root(), f'ZX_v{ver}_FE') if ver else self._configured_root()
+
+    def _configured_ts_path(self) -> str:
+        configured = str(self.config.get('TS_PATH') or '').strip()
+        if configured:
+            return configured
+        ver = self._configured_version()
+        return os.path.join(self._configured_root(), f'ZX_v{ver}_TS') if ver else self._configured_root()
+
+    def _configured_ts_tosec_subpath(self) -> str:
+        configured = str(self.config.get('TS_TOSEC_SUBPATH') or '').strip()
+        if configured:
+            return configured
+        ver = self._configured_version()
+        return f'TOSEC_v{ver}' if ver else 'TOSEC'
 
     def scan_multicopy_sources(self) -> Dict[str, Any]:
         """Escanea múltiples rutas de origen para la pestaña Multicopia."""
         
         # 1. Definir las rutas de origen
         source_paths = [
-            self.config.get('TEMP_PATH', 'c:\\ZX\\TEMP\\'), 
-            self.config.get('FE_PATH', 'c:\\ZX\\ZX_v40.9_FE\\'),
-            self.config.get('TS_PATH', 'c:\\ZX\\ZX_v40.9_TS\\')
+            self.config.get('TEMP_PATH', 'c:\\ZX\\TOSEC\\TEMP\\'), 
+            self._configured_fe_path(),
+            self._configured_ts_path()
         ]
         
         all_files: List[Dict[str, Any]] = []
@@ -67,7 +114,7 @@ class DirectoryScanner:
                                 'size': os.path.getsize(item_path),
                                 'tosec_info': file_info,
                                 'full_path': item_path,  # CLAVE: Guardamos la ruta completa
-                                'source_folder_name': Path(path).name # Nombre de la carpeta de origen (ej. TEMP, ZX_v40.9_FE)
+                                'source_folder_name': Path(path).name # Nombre de la carpeta de origen (ej. TEMP, ZX_vXX.X_FE)
                             })
                             total_files += 1
 
@@ -78,44 +125,116 @@ class DirectoryScanner:
             'total_files': total_files,
             'files': all_files
         }
-    
-    def get_multicopy_roots(self) -> Dict[str, Any]:
+    def _get_multicopy_mirror_bases(self) -> List[str]:
+        """Devuelve bases de mirror para Multicopia.
+
+        - Si existe ZX_MIRROR_BASES (separado por ';'), usa ese valor.
+        - Si no, usa los defaults esperados.
         """
-        Devuelve la lista inicial de las carpetas raíz para la navegación
-        de la pestaña Multicopia.
-        """
-        # Para TS, usamos la ruta completa incluyendo TOSEC_v40.9 para ser consistente
-        ts_full_path = os.path.join(
-            self.config.get('TS_PATH', 'c:\\ZX\\ZX_v40.9_TS\\'),
-            self.config.get('TS_TOSEC_SUBPATH', 'TOSEC_v40.9')
-        )
-        
-        root_paths = {
-            'TEMP': self.config.get('TEMP_PATH', 'c:\\ZX\\TEMP\\'), 
-            'FE': self.config.get('FE_PATH', 'c:\\ZX\\ZX_v40.9_FE\\'),
-            'TS': ts_full_path,
-            'UPD': self.config.get('UPDATES_TOSEC_PATH', 'c:\\ZX\\UPDATES_TOSEC\\')
+        raw = (os.environ.get("ZX_MIRROR_BASES") or "").strip()
+        if raw:
+            return [p.strip().rstrip("\\/") for p in raw.split(";") if p.strip()]
+        return [
+            r"\\Nasflk01\retro\TOSEC-ZX",
+            r"\\Nasflk01\SSDEXT01\TOSEC-ZX",
+        ]
+
+    def get_multicopy_virtual_root(self, collection: str) -> Dict[str, Any]:
+        """Listado virtual para FE/TS: muestra LOCAL + mirrors como carpetas clicables."""
+        coll = (collection or "").upper()
+        ver = str(self.config.get("VERSION") or "").strip()
+
+        items: List[Dict[str, Any]] = []
+
+        def _add(label: str, full_path: str):
+            if not full_path:
+                return
+            try:
+                if os.path.exists(full_path):
+                    items.append({
+                        'name': f"{label}  |  {full_path}",
+                        'type': 'folder',
+                        'path': full_path,
+                        'full_path': full_path,
+                        'file_count': 0,
+                        'has_subfolders': True
+                    })
+            except Exception:
+                return
+
+        if coll == "FE":
+            local = self._configured_fe_path()
+            _add("LOCAL (C:)", local)
+
+            for base in self._get_multicopy_mirror_bases():
+                if not ver:
+                    try:
+                        bn = os.path.basename(local.rstrip("\\/"))
+                        m = re.match(r"^ZX_v(\d+(?:\.\d+)*)_FE$", bn, re.IGNORECASE)
+                        ver = m.group(1) if m else ver
+                    except Exception:
+                        pass
+                if ver:
+                    p = os.path.join(base, f"ZX_v{ver}_FE")
+                    label = "NAS_RETRO" if "retro" in base.lower() else ("NAS_SSDEXT01" if "ssdext01" in base.lower() else "MIRROR")
+                    _add(label, p)
+
+        elif coll == "TS":
+            local = self._configured_ts_path()
+            _add("LOCAL (C:)", local)
+
+            for base in self._get_multicopy_mirror_bases():
+                if not ver:
+                    try:
+                        bn = os.path.basename(local.rstrip("\\/"))
+                        m = re.match(r"^ZX_v(\d+(?:\.\d+)*)_TS$", bn, re.IGNORECASE)
+                        ver = m.group(1) if m else ver
+                    except Exception:
+                        pass
+                if ver:
+                    p = os.path.join(base, f"ZX_v{ver}_TS")
+                    label = "NAS_RETRO" if "retro" in base.lower() else ("NAS_SSDEXT01" if "ssdext01" in base.lower() else "MIRROR")
+                    _add(label, p)
+
+        return {
+            'path': f'VROOT_{coll}',
+            'items': items,
+            'total_items': len(items)
         }
-        
+
+    def get_multicopy_roots(self) -> Dict[str, Any]:
+        r"""Raíces iniciales para Multicopia.
+
+        FE y TS son raíces *virtuales* (LOCAL + NAS) para que puedas seleccionar:
+          - c:\\ZX\\TOSEC\\ZX_vXX.X_FE\\ y TS\\
+          - \\Nasflk01\retro\TOSEC-ZX\ZX_vXX.X_FE\\ y TS\\
+          - \\Nasflk01\SSDEXT01\TOSEC-ZX\ZX_vXX.X_FE\\ y TS\\
+        """
+        root_paths = {
+            'TEMP': self.config.get('TEMP_PATH', r'c:\\ZX\\TOSEC\\TEMP\\'),
+            'FE': self.VROOT_FE,
+            'TS': self.VROOT_TS,
+            'UPD': self.config.get('UPDATES_TOSEC_PATH', r'c:\\ZX\\TOSEC\\UPDATES_TOSEC\\')
+        }
+
         initial_items = []
         for name, full_path in root_paths.items():
-            if os.path.exists(full_path):
-                # NOTA: No contamos archivos recursivamente aquí para evitar lentitud
+            if name in ('FE', 'TS') or (full_path and os.path.exists(full_path)):
                 initial_items.append({
                     'name': f"[{name}]",
                     'type': 'root_collection',
                     'path': full_path,
                     'full_path': full_path,
-                    'file_count': 0, 
+                    'file_count': 0,
                     'has_subfolders': True
                 })
-        
+
         return {
             'path': 'MULTICOPY_ROOT',
             'items': initial_items,
             'total_items': len(initial_items)
         }
-    
+
     def scan_root_folders(self, base_path: str, max_depth: int = 3) -> Dict[str, Any]:
         """Escanea las carpetas raíz - CONTEO COMPLETO con os.walk"""
         if not os.path.exists(base_path):
@@ -320,11 +439,11 @@ class DirectoryScanner:
             results['errors'].append(f"Archivo origen no existe: {source_file}")
             return results
         
-        # Para TS, incluir TOSEC_v40.9 en la ruta base
+        # Para TS, incluir la subcarpeta TOSEC de la versión detectada
         if collection == 'FE':
             base_path = self.config['FE_PATH']
         else:  # TS
-            base_path = os.path.join(self.config['TS_PATH'], self.config.get('TS_TOSEC_SUBPATH', 'TOSEC_v40.9'))
+            base_path = os.path.join(self.config['TS_PATH'], self._configured_ts_tosec_subpath())
         
         for dest_path in destinations:
             try:
@@ -340,80 +459,122 @@ class DirectoryScanner:
         
         return results
     
+    def _write_copy_log(self, collection: str, filename: str, destinations: List[str]) -> str:
+        """
+        Escribe un archivo de log con los destinos de copia.
+        Formato: COLECCION_YYYY-MM-DD_HH-MM.txt (agrupa por minuto)
+        Retorna la ruta del archivo de log creado.
+        """
+        if not destinations:
+            return ""
+        
+        # Crear nombre de archivo con fecha y hora (sin segundos para agrupar)
+        timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M")
+        log_filename = f"{collection}_{timestamp}.txt"
+        
+        # Guardar en la carpeta TEMP
+        log_path = os.path.join(self.config['TEMP_PATH'], log_filename)
+        
+        try:
+            # Si ya existe un log con el mismo timestamp, añadir al existente
+            file_exists = os.path.exists(log_path)
+            
+            with open(log_path, 'a', encoding='utf-8') as f:
+                if not file_exists:
+                    f.write(f"# Log de copias a {collection}\n")
+                    f.write(f"# Fecha: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
+                    f.write(f"# {'='*60}\n\n")
+                
+                f.write(f"Archivo: {filename}\n")
+                f.write(f"Destinos:\n")
+                for dest in destinations:
+                    f.write(f"  -> {dest}\n")
+                f.write("\n")
+            
+            print(f"[LOG] Escrito log en: {log_path}")
+            return log_path
+        except Exception as e:
+            print(f"[LOG ERROR] Error escribiendo log: {e}")
+            return ""
+    
     def copy_file_to_updates_tosec(self, source_file: str, destinations: List[str], collection: str, updates_base: str) -> Dict[str, Any]:
-        """Copia un archivo a UPDATES_TOSEC (misma lógica que copy_file_to_destinations pero con ruta base diferente)"""
+        """Copia a la carpeta de UPDATES_TOSEC de la versión configurada.
+
+        No selecciona la primera carpeta FE/TS encontrada, porque podría pertenecer
+        a una versión anterior. Si la estructura de la versión actual aún no existe,
+        se crea automáticamente.
+        """
         results = {
             'success': [],
             'errors': [],
             'file': os.path.basename(source_file)
         }
-        
+
         if not os.path.exists(source_file):
             results['errors'].append(f"Archivo origen no existe: {source_file}")
             return results
-        
-        # Determinar carpeta base dentro de UPDATES_TOSEC
+
+        ver = self._configured_version()
+        if not ver:
+            results['errors'].append('No hay una versión TOSEC configurada')
+            return results
+
         if collection == 'FE':
-            # Buscar carpeta FE en UPDATES_TOSEC (ej: ZX_v41_FE)
-            base_path = None
-            if os.path.exists(updates_base):
-                for item in os.listdir(updates_base):
-                    if 'FE' in item.upper() and os.path.isdir(os.path.join(updates_base, item)):
-                        base_path = os.path.join(updates_base, item)
-                        break
-            if not base_path:
-                results['errors'].append(f"No se encontró carpeta FE en {updates_base}")
-                return results
-        else:  # TS
-            # Buscar carpeta TS en UPDATES_TOSEC (ej: ZX_v41_TS)
-            base_path = None
-            if os.path.exists(updates_base):
-                for item in os.listdir(updates_base):
-                    if 'TS' in item.upper() and os.path.isdir(os.path.join(updates_base, item)):
-                        ts_folder = os.path.join(updates_base, item)
-                        # Añadir subcarpeta TOSEC si existe
-                        tosec_subpath = self.config.get('TS_TOSEC_SUBPATH', 'TOSEC_v41')
-                        if os.path.exists(os.path.join(ts_folder, tosec_subpath)):
-                            base_path = os.path.join(ts_folder, tosec_subpath)
-                        else:
-                            base_path = ts_folder
-                        break
-            if not base_path:
-                results['errors'].append(f"No se encontró carpeta TS en {updates_base}")
-                return results
-        
+            base_path = os.path.join(updates_base, f'ZX_v{ver}_FE')
+        else:
+            base_path = os.path.join(
+                updates_base,
+                f'ZX_v{ver}_TS',
+                self._configured_ts_tosec_subpath(),
+            )
+
+        try:
+            os.makedirs(base_path, exist_ok=True)
+        except Exception as e:
+            results['errors'].append(f"No se pudo crear la ruta {base_path}: {e}")
+            return results
+
         for dest_path in destinations:
             try:
                 full_dest_path = os.path.join(base_path, dest_path)
                 dest_dir = os.path.dirname(full_dest_path)
-                
                 os.makedirs(dest_dir, exist_ok=True)
                 shutil.copy2(source_file, full_dest_path)
                 results['success'].append(dest_path)
-                
             except Exception as e:
                 results['errors'].append(f"Error copiando a {dest_path}: {str(e)}")
-        
+
         return results
-    
+
     def process_temp_file(self, filename: str, selected_destinations: Dict[str, List[str]]) -> Dict[str, Any]:
-        """Procesa un archivo de TEMP"""
+        """Procesa un archivo de TEMP y genera log de copias"""
         source_file = os.path.join(self.config['TEMP_PATH'], filename)
         
         results = {
             'filename': filename,
             'FE': {'success': [], 'errors': []},
             'TS': {'success': [], 'errors': []},
-            'overall_success': False
+            'overall_success': False,
+            'logs': []
         }
         
         if 'FE' in selected_destinations and selected_destinations['FE']:
             fe_results = self.copy_file_to_destinations(source_file, selected_destinations['FE'], 'FE')
             results['FE'] = fe_results
+            # Escribir log si hubo copias exitosas
+            if fe_results.get('success'):
+                log_path = self._write_copy_log('FE', filename, fe_results['success'])
+                if log_path:
+                    results['logs'].append(log_path)
         
         if 'TS' in selected_destinations and selected_destinations['TS']:
             ts_results = self.copy_file_to_destinations(source_file, selected_destinations['TS'], 'TS')
             results['TS'] = ts_results
+            # Escribir log si hubo copias exitosas
+            if ts_results.get('success'):
+                log_path = self._write_copy_log('TS', filename, ts_results['success'])
+                if log_path:
+                    results['logs'].append(log_path)
         
         total_success = len(results['FE'].get('success', [])) + len(results['TS'].get('success', []))
         results['overall_success'] = total_success > 0
@@ -464,30 +625,106 @@ class DirectoryScanner:
         """
         Detecta carpeta de rango alfabético REAL.
         Formatos válidos:
-        - Con espacios: "A - L", "M - Z", "123 - L"
-        - Sin espacios (cortos): "A-L", "M-Z", "123-L" (máximo 3 caracteres cada lado)
-        - Rangos largos: "AAA - AZZ", "ASTONISHING - AE"
-        NO detecta nombres de juegos como "R-TYPE" o "QUIVIRA - THE ADVENTURE"
+        - Con corchetes: "[A - ADVEN]", "[ARCTIC - ASTRO]" (FE)
+        - Sin corchetes con espacios: "A - ADVENTURER", "ARCTIC - ASTRO" (TS 00 CARPETAS, ALFABETO CLASICOS)
+        - Sin espacios: "A-AL", "AM-AZ", "B-BLO", "M-Z", "123-L" (TS ALFABETO HOMEBREW, AÑOS)
+        NO detecta:
+        - Nombres de juegos como "R-TYPE", "3-D POOL", "VOLCANO - THE ACTION GAME", "VEC - MAN"
         """
-        # Patrón para rangos cortos sin espacios (ej: A-L, M-Z, 123-L)
-        short_pattern = r'^([A-Z0-9]{1,3})-([A-Z0-9]{1,3})$'
-        if re.match(short_pattern, folder_name, re.IGNORECASE):
+        # Quitar corchetes si los tiene para analizar el contenido
+        clean_name = folder_name.strip('[]').strip()
+        
+        # Patrón para rangos con espacios alrededor del guión (prioridad)
+        # Formato: "ALGO - ALGO" donde cada parte es alfanumérica
+        spaced_pattern = r'^([A-Z0-9][A-Z0-9 ]{0,15})\s+-\s+([A-Z0-9][A-Z0-9 ]{0,15})$'
+        match = re.match(spaced_pattern, clean_name, re.IGNORECASE)
+        if match:
+            part1 = match.group(1).strip().upper()
+            part2 = match.group(2).strip().upper()
+            
+            # Si alguna parte tiene más de 2 palabras, NO es rango (es nombre de juego)
+            words1 = part1.split()
+            words2 = part2.split()
+            if len(words1) > 2 or len(words2) > 2:
+                return False
+            
+            # Si la segunda parte tiene palabras muy largas (>10 chars), probablemente es nombre de juego
+            if any(len(w) > 10 for w in words2):
+                return False
+            
+            # VALIDACIÓN CLAVE: En un rango alfabético real, la segunda parte debe:
+            # 1. Empezar con la misma letra que la primera parte, O
+            # 2. Empezar con una letra posterior alfabéticamente
+            # Esto descarta "VEC - MAN" (V vs M), "V - THE" (V vs T)
+            first_char_1 = part1[0] if part1 else ''
+            first_char_2 = part2[0] if part2 else ''
+
+            # Si ambos empiezan por letra:
+            # - Permitimos rangos tipo "M - Z" (ambos de 1 char)
+            # - Pero si alguna parte tiene mas de 1 caracter, exigir misma letra inicial
+            #   para evitar falsos positivos con titulos tipo "QUIVIRA - THE ADVENTURE"
+            if first_char_1.isalpha() and first_char_2.isalpha():
+                if (len(part1) > 1 or len(part2) > 1) and first_char_1 != first_char_2:
+                    return False
+            
+            # Si ambos empiezan por letra
+            if first_char_1.isalpha() and first_char_2.isalpha():
+                # La segunda parte debe empezar por la misma letra o posterior
+                if first_char_2 < first_char_1:
+                    return False
+            
+            # Si la primera es número y la segunda letra, es válido (ej: "123 - 3D LUN")
+            # Si ambos son números, es válido
+                
             return True
         
-        # Patrón para rangos con espacios (ej: A - L, 123 - L, AAA - AZZ)
-        spaced_pattern = r'^([A-Z0-9]{1,12})\s+-\s+([A-Z0-9]{1,12})$'
-        if re.match(spaced_pattern, folder_name, re.IGNORECASE):
+        # Patrón para rangos cortos sin espacios
+        # SOLO si ambas partes son cortas (max 3 chars) para evitar "R-TYPE"
+        # Formato: LETRAS/NUMEROS(1-3) - LETRAS(1-3)
+        short_pattern = r'^([A-Z0-9]{1,3})-([A-Z]{1,3})$'
+        short_match = re.match(short_pattern, clean_name, re.IGNORECASE)
+        if short_match:
+            part1 = short_match.group(1).upper()
+            part2 = short_match.group(2).upper()
+            
+            # Aplicar la misma validación de orden alfabético
+            first_char_1 = part1[0] if part1 else ''
+            first_char_2 = part2[0] if part2 else ''
+
+            # Si ambos empiezan por letra:
+            # - Permitimos rangos tipo "M - Z" (ambos de 1 char)
+            # - Pero si alguna parte tiene mas de 1 caracter, exigir misma letra inicial
+            #   para evitar falsos positivos con titulos tipo "QUIVIRA - THE ADVENTURE"
+            if first_char_1.isalpha() and first_char_2.isalpha():
+                if (len(part1) > 1 or len(part2) > 1) and first_char_1 != first_char_2:
+                    return False
+            
+            # Si ambos empiezan por letra, verificar orden
+            if first_char_1.isalpha() and first_char_2.isalpha():
+                if first_char_2 < first_char_1:
+                    return False  # "VEC-MAN" falla aquí: M < V
+            
             return True
         
         return False
     
     def _parse_range_folder(self, folder_name: str) -> tuple:
-        """Parsea carpeta de rango"""
-        # Primero intentar con espacios, luego sin
-        parts = re.split(r'\s*-\s*', folder_name)
-        if len(parts) >= 2:
-            return (parts[0].strip().upper(), parts[1].strip().upper())
-        return (folder_name.upper(), folder_name.upper())
+        """Parsea carpeta de rango - quita corchetes si los tiene"""
+        clean_name = folder_name.strip('[]').strip()
+        
+        # Primero intentar con espacios alrededor del guión
+        if ' - ' in clean_name:
+            parts = clean_name.split(' - ')
+            if len(parts) >= 2:
+                return (parts[0].strip().upper(), parts[1].strip().upper())
+        
+        # Luego intentar sin espacios (formato A-AL, AM-AZ, 123-L, etc.)
+        # Buscar el guión que NO esté al inicio
+        match = re.match(r'^([A-Z0-9]+)-([A-Z0-9]+)$', clean_name, re.IGNORECASE)
+        if match:
+            return (match.group(1).upper(), match.group(2).upper())
+        
+        return (clean_name.upper(), clean_name.upper())
 
     def _longest_common_prefix(self, s1: str, s2: str) -> str:
         """Calcula prefijo común más largo"""
@@ -535,7 +772,7 @@ class DirectoryScanner:
         return None
 
     def _find_range_folder(self, base_path: str, title: str) -> Optional[str]:
-        """Busca carpeta de rango correcta con lógica LCP"""
+        """Busca carpeta de rango correcta - el título debe estar entre START y END del rango"""
         if not os.path.exists(base_path):
             return None
         
@@ -546,36 +783,28 @@ class DirectoryScanner:
             if not range_folders:
                 return None
             
-            title_upper = title.upper()
+            title_upper = title.upper().strip()
             sorted_ranges = sorted(range_folders)
             
-            first_start, _ = self._parse_range_folder(sorted_ranges[0])
-            if title_upper < first_start:
-                return sorted_ranges[0]
-            
-            for i in range(len(sorted_ranges)):
-                current_folder = sorted_ranges[i]
-                current_start, current_end = self._parse_range_folder(current_folder)
+            # Buscar el rango donde START <= title <= END
+            for folder in sorted_ranges:
+                start, end = self._parse_range_folder(folder)
                 
-                if i == len(sorted_ranges) - 1:
-                    return current_folder
-                
-                next_folder = sorted_ranges[i + 1]
-                next_start, _ = self._parse_range_folder(next_folder)
-                
-                if title_upper >= current_start and title_upper < next_start:
-                    if title_upper <= current_end:
-                        return current_folder
+                # Comparar el título con el rango
+                # El título debe ser >= start y <= end (o empezar con algo <= end)
+                if title_upper >= start:
+                    # Verificar si está dentro del rango
+                    # Comparamos solo los primeros N caracteres donde N = len(end)
+                    title_prefix = title_upper[:len(end)] if len(title_upper) > len(end) else title_upper
                     
-                    lcp_prev = len(self._longest_common_prefix(title_upper, current_end))
-                    lcp_next = len(self._longest_common_prefix(title_upper, next_start))
+                    if title_prefix <= end:
+                        return folder
                     
-                    if lcp_next > lcp_prev:
-                        return next_folder
-                    else:
-                        return current_folder
+                    # Si el título es mayor que end, podría estar en el siguiente rango
+                    # Continuamos buscando
             
-            return sorted_ranges[-1]
+            # Si no encontro rango exacto, no forzar un rango
+            return None
                     
         except (PermissionError, OSError):
             pass
@@ -666,7 +895,7 @@ class DirectoryScanner:
                         years = [year_int]
                     
                     has_classic = any(1982 <= y <= 1993 for y in years)
-                    has_homebrew = any(1994 <= y <= 2025 for y in years)
+                    has_homebrew = any(y >= 1994 for y in years)
                     
                     if has_classic and has_homebrew:
                         category = 'both'
@@ -681,12 +910,20 @@ class DirectoryScanner:
                     category = 'unknown'
                     years = []
             
+            # Etiquetas extra (p.ej. (16K), (128K), (EN), etc.)
+            base_name = os.path.splitext(filename)[0]
+            paren_groups = re.findall(r'\(([^()]*)\)', base_name)
+            extra_tags = []
+            if len(paren_groups) >= 3:
+                extra_tags = [t.strip().upper() for t in paren_groups[2:] if t and t.strip()]
+
             return {
                 'title': info['title'].strip(),
                 'year': info['year'],
                 'year_int': year_int,
                 'years': years,
                 'publisher': info['publisher'].strip(),
+                'tags': extra_tags,
                 'category': category,
                 'is_tosec': True
             }
@@ -697,6 +934,7 @@ class DirectoryScanner:
             'year_int': 0,
             'years': [],
             'publisher': 'unknown',
+            'tags': [],
             'category': 'unknown',
             'is_tosec': False
         }
@@ -734,7 +972,17 @@ class DirectoryScanner:
         return '123'
     
     def _get_decade_range(self, year: int) -> str:
-        """Calcula rango de década"""
+        """Calcula el rango de carpeta para agrupar por décadas.
+
+        Nota importante (HOMEBREW):
+        - Para 1994-1999 se usa "1994-1999" (NO "1990-1999"), porque la colección
+          HOMEBREW empieza en 1994.
+        - A partir de 2000 se usan décadas normales: 2000-2009, 2010-2019, 2020-2029, etc.
+        """
+        if year <= 0:
+            return "19XX"
+        if 1994 <= year <= 1999:
+            return "1994-1999"
         if year < 1980:
             return "19XX"
         start = (year // 10) * 10
@@ -746,7 +994,8 @@ class DirectoryScanner:
         title = tosec_info.get('title', '').strip()
         years = tosec_info.get('years', [])
         year_int = tosec_info.get('year_int', 0)
-        file_type = self.FILE_TYPES.get(extension, 'OTROS')
+        file_type_ts = self.FILE_TYPES.get(extension, 'OTROS')  # Para TS (TAPs, TZXs, DISCOS...)
+        file_type_fe = self.FILE_TYPES_FE.get(extension, 'OTROS')  # Para FE (TAP, TZX, DSK...)
         
         letter = self._get_initial_letter(title)
         game_folder = self._create_game_folder_name(title)
@@ -757,7 +1006,17 @@ class DirectoryScanner:
         if not years and year_int > 0:
             years = [year_int]
         
-        # === DESTINOS FE ===
+        # --- Selecciones especiales por etiqueta (no reemplaza los destinos normales) ---
+        tags = set(tosec_info.get('tags', []) or [])
+        is_16k = '16K' in tags
+        if is_16k:
+            years_for_16k = years if years else ([year_int] if year_int else [])
+            for y in years_for_16k:
+                if y and y > 0:
+                    suggestions['FE'].append(f"05 SELECCIONES/MISCELANEA/16K GAMES/{y}/{filename}")
+                    suggestions['TS'].append(f"04 SELECCIONES/MISCELANEA/16K GAMES/{y}/{filename}")
+
+        # === DESTINOS FE (usa file_type_fe: TAP, TZX, DSK, etc.) ===
         suggestions['FE'].append(f"00 TOSEC ALL/ALFABETO TOSEC/{letter}/{filename}")
         
         # 00 TOSEC ALL/CARPETAS - Buscar carpeta del juego
@@ -768,51 +1027,54 @@ class DirectoryScanner:
         else:
             suggestions['FE'].append(f"00 TOSEC ALL/CARPETAS/{letter}/{game_folder}/{filename}")
         
-        suggestions['FE'].append(f"00 TOSEC ALL/TIPOS DE ARCHIVO/{file_type}/{letter}/{filename}")
+        suggestions['FE'].append(f"00 TOSEC ALL/TIPOS DE ARCHIVO/{file_type_fe}/{letter}/{filename}")
         
         for year in years:
             if 1982 <= year <= 1993:
                 suggestions['FE'].append(f"01 AÑOS/1982-1993 CLASICOS/{year}/{letter}/{filename}")
-            elif 1994 <= year <= 2025:
+            elif year >= 1994:
                 decade = self._get_decade_range(year)
-                suggestions['FE'].append(f"01 AÑOS/1994-2025 HOMEBREW/{decade}/{year}/{filename}")
+                suggestions['FE'].append(f"01 AÑOS/1994-20XX HOMEBREW/{decade}/{year}/{filename}")
         
+        # 02 CLASICOS FE - Usa file_type_ts (TAPs, TZXs, DISCOS) igual que TS
         if any(1982 <= y <= 1993 for y in years):
-            fe_classic_path = os.path.join(self.config['FE_PATH'], "02 CLASICOS/ALFABETO CLASICOS", letter, file_type)
+            fe_classic_path = os.path.join(self.config['FE_PATH'], "02 CLASICOS/ALFABETO CLASICOS", letter, file_type_ts)
             range_folder = self._find_range_folder(fe_classic_path, title)
             if range_folder:
                 # Buscar subcarpeta del juego dentro del rango
                 game_subfolder = self._find_game_folder(os.path.join(fe_classic_path, range_folder), title)
                 if game_subfolder:
-                    suggestions['FE'].append(f"02 CLASICOS/ALFABETO CLASICOS/{letter}/{file_type}/{range_folder}/{game_subfolder}/{filename}")
+                    suggestions['FE'].append(f"02 CLASICOS/ALFABETO CLASICOS/{letter}/{file_type_ts}/{range_folder}/{game_subfolder}/{filename}")
                 else:
-                    suggestions['FE'].append(f"02 CLASICOS/ALFABETO CLASICOS/{letter}/{file_type}/{range_folder}/{filename}")
+                    suggestions['FE'].append(f"02 CLASICOS/ALFABETO CLASICOS/{letter}/{file_type_ts}/{range_folder}/{filename}")
             else:
                 # Buscar subcarpeta del juego directamente
                 game_subfolder = self._find_game_folder(fe_classic_path, title)
                 if game_subfolder:
-                    suggestions['FE'].append(f"02 CLASICOS/ALFABETO CLASICOS/{letter}/{file_type}/{game_subfolder}/{filename}")
+                    suggestions['FE'].append(f"02 CLASICOS/ALFABETO CLASICOS/{letter}/{file_type_ts}/{game_subfolder}/{filename}")
                 else:
-                    suggestions['FE'].append(f"02 CLASICOS/ALFABETO CLASICOS/{letter}/{file_type}/{filename}")
+                    suggestions['FE'].append(f"02 CLASICOS/ALFABETO CLASICOS/{letter}/{file_type_ts}/{filename}")
         
-        if any(1994 <= y <= 2025 for y in years):
+        if any(y >= 1994 for y in years):
             suggestions['FE'].append(f"03 HOMEBREW/ALFABETO HOMEBREW/{letter}/{filename}")
         
-        # === DESTINOS TS ===
+        # === DESTINOS TS (usa file_type_ts: TAPs, TZXs, DISCOS...) ===
         ts_base = self.config.get('TS_TOSEC_SUBPATH', 'TOSEC')
         
-        # 00 CARPETAS - Buscar carpeta de rango Y carpeta del juego dentro
+        # 00 CARPETAS - Detección dinámica de rangos
+        # Si la carpeta tiene subcarpetas de rango, las usa. Si no, va directo a carpeta del juego.
         ts_carpetas_path = os.path.join(self.config['TS_PATH'], ts_base, "00 CARPETAS", letter)
         range_folder_carpetas = self._find_range_folder(ts_carpetas_path, title)
+        
         if range_folder_carpetas:
-            # Buscar la carpeta específica del juego dentro del rango
+            # Hay rangos - buscar carpeta del juego dentro del rango
             game_subfolder = self._find_game_folder(os.path.join(ts_carpetas_path, range_folder_carpetas), title)
             if game_subfolder:
                 suggestions['TS'].append(f"00 CARPETAS/{letter}/{range_folder_carpetas}/{game_subfolder}/{filename}")
             else:
                 suggestions['TS'].append(f"00 CARPETAS/{letter}/{range_folder_carpetas}/{game_folder}/{filename}")
         else:
-            # Buscar carpeta del juego directamente en la letra
+            # No hay rangos - carpeta del juego directamente
             game_subfolder = self._find_game_folder(ts_carpetas_path, title)
             if game_subfolder:
                 suggestions['TS'].append(f"00 CARPETAS/{letter}/{game_subfolder}/{filename}")
@@ -822,58 +1084,79 @@ class DirectoryScanner:
         # 01 AÑOS
         for year in years:
             if 1982 <= year <= 1993:
-                ts_year_path = os.path.join(self.config['TS_PATH'], ts_base, "01 AÑOS/1982-1993 CLASICOS", str(year), letter, file_type)
+                ts_year_path = os.path.join(self.config['TS_PATH'], ts_base, "01 AÑOS/1982-1993 CLASICOS", str(year), letter, file_type_ts)
                 range_folder = self._find_range_folder(ts_year_path, title)
                 if range_folder:
-                    suggestions['TS'].append(f"01 AÑOS/1982-1993 CLASICOS/{year}/{letter}/{file_type}/{range_folder}/{filename}")
+                    suggestions['TS'].append(f"01 AÑOS/1982-1993 CLASICOS/{year}/{letter}/{file_type_ts}/{range_folder}/{filename}")
                 else:
-                    suggestions['TS'].append(f"01 AÑOS/1982-1993 CLASICOS/{year}/{letter}/{file_type}/{filename}")
+                    suggestions['TS'].append(f"01 AÑOS/1982-1993 CLASICOS/{year}/{letter}/{file_type_ts}/{filename}")
                     
-            elif 1994 <= year <= 2025:
+            elif year >= 1994:
                 decade = self._get_decade_range(year)
-                ts_homebrew_year_path = os.path.join(self.config['TS_PATH'], ts_base, f"01 AÑOS/1994-2025 HOMEBREW/{decade}/{year}/{file_type}")
+                ts_homebrew_year_path = os.path.join(self.config['TS_PATH'], ts_base, f"01 AÑOS/1994-20XX HOMEBREW/{decade}/{year}/{file_type_ts}")
                 letter_range = self._find_letter_range_folder(ts_homebrew_year_path, title)
                 
                 if letter_range:
-                    suggestions['TS'].append(f"01 AÑOS/1994-2025 HOMEBREW/{decade}/{year}/{file_type}/{letter_range}/{filename}")
+                    suggestions['TS'].append(f"01 AÑOS/1994-20XX HOMEBREW/{decade}/{year}/{file_type_ts}/{letter_range}/{filename}")
                 else:
-                    suggestions['TS'].append(f"01 AÑOS/1994-2025 HOMEBREW/{decade}/{year}/{file_type}/{filename}")
+                    suggestions['TS'].append(f"01 AÑOS/1994-20XX HOMEBREW/{decade}/{year}/{file_type_ts}/{filename}")
         
         # 02 CLASICOS - Buscar carpeta de rango Y subcarpeta del juego
         if any(1982 <= y <= 1993 for y in years):
-            ts_classic_path = os.path.join(self.config['TS_PATH'], ts_base, "02 CLASICOS/ALFABETO CLASICOS", letter, file_type)
+            ts_classic_path = os.path.join(self.config['TS_PATH'], ts_base, "02 CLASICOS/ALFABETO CLASICOS", letter, file_type_ts)
             range_folder = self._find_range_folder(ts_classic_path, title)
             if range_folder:
                 # Buscar subcarpeta del juego dentro del rango
                 game_subfolder = self._find_game_folder(os.path.join(ts_classic_path, range_folder), title)
                 if game_subfolder:
-                    suggestions['TS'].append(f"02 CLASICOS/ALFABETO CLASICOS/{letter}/{file_type}/{range_folder}/{game_subfolder}/{filename}")
+                    suggestions['TS'].append(f"02 CLASICOS/ALFABETO CLASICOS/{letter}/{file_type_ts}/{range_folder}/{game_subfolder}/{filename}")
                 else:
-                    suggestions['TS'].append(f"02 CLASICOS/ALFABETO CLASICOS/{letter}/{file_type}/{range_folder}/{filename}")
+                    suggestions['TS'].append(f"02 CLASICOS/ALFABETO CLASICOS/{letter}/{file_type_ts}/{range_folder}/{filename}")
             else:
                 # Buscar subcarpeta del juego directamente
                 game_subfolder = self._find_game_folder(ts_classic_path, title)
                 if game_subfolder:
-                    suggestions['TS'].append(f"02 CLASICOS/ALFABETO CLASICOS/{letter}/{file_type}/{game_subfolder}/{filename}")
+                    suggestions['TS'].append(f"02 CLASICOS/ALFABETO CLASICOS/{letter}/{file_type_ts}/{game_subfolder}/{filename}")
                 else:
-                    suggestions['TS'].append(f"02 CLASICOS/ALFABETO CLASICOS/{letter}/{file_type}/{filename}")
+                    suggestions['TS'].append(f"02 CLASICOS/ALFABETO CLASICOS/{letter}/{file_type_ts}/{filename}")
         
         # 03 HOMEBREW
-        if any(1994 <= y <= 2025 for y in years):
-            ts_homebrew_path = os.path.join(self.config['TS_PATH'], ts_base, "03 HOMEBREW/ALFABETO HOMEBREW", letter, file_type)
+        if any(y >= 1994 for y in years):
+            ts_homebrew_path = os.path.join(self.config['TS_PATH'], ts_base, "03 HOMEBREW/ALFABETO HOMEBREW", letter, file_type_ts)
             range_folder = self._find_range_folder(ts_homebrew_path, title)
             if range_folder:
                 game_subfolder = self._find_game_folder(os.path.join(ts_homebrew_path, range_folder), title)
                 if game_subfolder:
-                    suggestions['TS'].append(f"03 HOMEBREW/ALFABETO HOMEBREW/{letter}/{file_type}/{range_folder}/{game_subfolder}/{filename}")
+                    suggestions['TS'].append(f"03 HOMEBREW/ALFABETO HOMEBREW/{letter}/{file_type_ts}/{range_folder}/{game_subfolder}/{filename}")
                 else:
-                    suggestions['TS'].append(f"03 HOMEBREW/ALFABETO HOMEBREW/{letter}/{file_type}/{range_folder}/{filename}")
+                    suggestions['TS'].append(f"03 HOMEBREW/ALFABETO HOMEBREW/{letter}/{file_type_ts}/{range_folder}/{filename}")
             else:
                 game_subfolder = self._find_game_folder(ts_homebrew_path, title)
                 if game_subfolder:
-                    suggestions['TS'].append(f"03 HOMEBREW/ALFABETO HOMEBREW/{letter}/{file_type}/{game_subfolder}/{filename}")
+                    suggestions['TS'].append(f"03 HOMEBREW/ALFABETO HOMEBREW/{letter}/{file_type_ts}/{game_subfolder}/{filename}")
                 else:
-                    suggestions['TS'].append(f"03 HOMEBREW/ALFABETO HOMEBREW/{letter}/{file_type}/{filename}")
+                    suggestions['TS'].append(f"03 HOMEBREW/ALFABETO HOMEBREW/{letter}/{file_type_ts}/{filename}")
+
+        # --- Ordenar destinos para mostrarlos por grupos (00,01,02,03,04,05...) ---
+        def _prio(p: str) -> int:
+            m = re.match(r'^(\d{2})\b', p.strip())
+            return int(m.group(1)) if m else 99
+
+        for platform in ('FE', 'TS'):
+            items = suggestions.get(platform, [])
+            # Orden estable: primero por prefijo numérico, luego mantiene orden relativo original
+            items_sorted = sorted(list(enumerate(items)), key=lambda t: (_prio(t[1]), t[0]))
+            # Quitar duplicados manteniendo el orden ya ordenado
+            seen = set()
+            cleaned = []
+            for _, p in items_sorted:
+                key = p.lower()
+                if key in seen:
+                    continue
+                seen.add(key)
+                cleaned.append(p)
+            suggestions[platform] = cleaned
+
         
         return suggestions
 

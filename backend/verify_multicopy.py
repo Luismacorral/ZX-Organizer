@@ -4,9 +4,9 @@ import os
 import json
 
 API_BASE = 'http://localhost:5000/api'
-TEMP_PATH = r'c:\ZX\TEMP'
-FE_PATH = r'c:\ZX\ZX_v40.9_FE'
-TS_PATH = r'c:\ZX\ZX_v40.9_TS'
+TEMP_PATH = r'c:\ZX\TOSEC\TEMP'
+FE_PATH = r'c:\ZX\TOSEC\ZX_v41.1_FE'
+TS_PATH = r'c:\ZX\TOSEC\ZX_v41.1_TS'
 
 def test_multicopy():
     print("Testing /api/multicopy/execute...")

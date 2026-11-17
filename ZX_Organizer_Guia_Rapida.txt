@@ -1,0 +1,151 @@
+ZX Organizer (backend Flask) — Guía rápida (2026-01-14)
+=====================================================
+
+1) Qué es esto
+--------------
+Este proyecto se ejecuta como un servidor Flask (backend) que sirve una interfaz web (frontend)
+desde la carpeta:
+  backend\build\
+
+Cuando está arrancado, la “app” se usa desde el navegador en:
+  http://localhost:5000
+
+Además, puede empaquetarse como .exe (sin instalar Python) con PyInstaller.
+
+2) Ejecutarlo en modo Python (desarrollo / uso local)
+-----------------------------------------------------
+Opción recomendada (sin activar venv):
+  cd /d C:\ZX\zx-organizer\backend
+  .\.venv\Scripts\python.exe app.py
+
+Opción alternativa (activando venv):
+  cd /d C:\ZX\zx-organizer\backend
+  .\.venv\Scripts\activate
+  python app.py
+
+El script abre el navegador automáticamente (si no lo desactivas; ver variables de entorno).
+
+3) Configuración de rutas (config.json + wizard)
+------------------------------------------------
+La app usa un archivo de configuración JSON con rutas:
+  FE_PATH, TS_PATH, TS_TOSEC_SUBPATH, TEMP_PATH, UPDATES_PATH, BACKUP_PATH, etc.
+
+Primera ejecución:
+- Si no existe config.json (o falta alguna ruta clave), se lanza un “wizard” que te pregunta
+  por las rutas y lo guarda.
+- También puedes forzarlo siempre con:
+    python app.py --setup
+  o en exe:
+    zx-organizer.exe --setup
+
+Dónde se guarda config.json:
+- Preferente: al lado del app.py (modo Python) o al lado del .exe (modo exe).
+- Si no hay permisos de escritura, cae a:
+    %APPDATA%\ZXOrganizer\config.json
+
+Importante sobre TS_PATH + subcarpeta:
+- Si pones TS_PATH ya apuntando a ...\TOSEC_vXX, entonces deja TS_TOSEC_SUBPATH vacío
+  (ENTER) para no duplicar (evitar ...\TOSEC_vXX\TOSEC_vXX).
+
+4) Variables de entorno útiles (opcional)
+-----------------------------------------
+Estas variables permiten “override” sin tocar config.json (según versión parcheada):
+
+- ZX_PORT
+  Cambia el puerto (por defecto 5000).
+  Ejemplo:
+    set ZX_PORT=5001
+
+- ZX_DEBUG
+  Fuerza debug. En .exe suele ir OFF por defecto.
+  Ejemplo:
+    set ZX_DEBUG=1
+
+- ZX_NO_BROWSER
+  Si vale "1", NO abrirá el navegador automáticamente.
+  Ejemplo:
+    set ZX_NO_BROWSER=1
+
+- ZX_FE_PATH, ZX_TS_PATH, ZX_TEMP_PATH, ZX_UPDATES_PATH, ZX_BACKUP_PATH, etc.
+  (Si están implementadas, sobrescriben el JSON.)
+
+Nota: si alguna variable no tiene efecto, es que en tu versión de app.py aún no se usa.
+
+5) Carpeta build/ y por qué NO suele “sobrar”
+---------------------------------------------
+backend\build\ contiene la UI (index.html y assets).
+
+- Si ejecutas el backend con python app.py y quieres UI, build/ es necesaria.
+- Si borras build/, el servidor puede arrancar, pero verás 404 o página en blanco.
+
+6) Empaquetar como ejecutable (.exe) con PyInstaller
+----------------------------------------------------
+Objetivo: que funcione en otro PC sin Python.
+
+Desde:
+  cd /d C:\ZX\zx-organizer\backend
+  .\.venv\Scripts\activate
+
+Recomendado (carpeta dist, arranca más rápido y menos problemas):
+  pyinstaller --onedir --name zx-organizer --add-data "build;build" app.py
+
+Sin consola (más “app”, menos logs):
+  pyinstaller --onedir --noconsole --name zx-organizer --add-data "build;build" app.py
+
+Resultado:
+  backend\dist\zx-organizer\
+    zx-organizer.exe
+    (más ficheros necesarios)
+
+Ejecución del .exe:
+  cd /d C:\ZX\zx-organizer\backend\dist\zx-organizer
+  zx-organizer.exe --setup   (primera vez)
+  zx-organizer.exe           (siguientes veces)
+
+Para “exportárselo” a un colega:
+- Enviar TODA la carpeta:
+    backend\dist\zx-organizer\
+- (No solo el exe.)
+
+7) ¿Para qué sirve el .exe si ya puedo hacer python app.py?
+-----------------------------------------------------------
+Para TI (si ya tienes el proyecto): aporta poco (un .bat ya es rápido).
+Para otros (sin Python): es la forma práctica de distribuirlo y evitar dependencias/venv.
+
+8) Limpieza: ¿puedo borrar build/ y dist/?
+------------------------------------------
+- dist/ (PyInstaller): puedes borrarlo si NO vas a usar el exe. No afecta a python app.py.
+- build/ (UI): NO lo borres si la interfaz vive ahí y la estás sirviendo desde Flask.
+
+9) Problemas típicos y soluciones rápidas
+-----------------------------------------
+A) “NameError: Path is not defined”
+- Falta: from pathlib import Path (ya está corregido en app_patched_fixed.py).
+
+B) No se “abre el programa”, solo consola
+- Es normal: Flask es servidor. Solución: abrir http://localhost:5000
+  o usar auto-abrir navegador (ya lo hace, salvo ZX_NO_BROWSER=1).
+
+C) Puerto 5000 ocupado
+  netstat -ano | findstr :5000
+  taskkill /PID <PID> /F
+
+D) En LAN no abre desde móvil/otro PC
+- Entra por http://TU_IP_LOCAL:5000 y permite firewall en Windows.
+
+E) Pantalla en blanco / 404 en exe
+- Faltó empaquetar build/:
+    --add-data "build;build"
+- O tu build real no está en backend\build (revisar estructura).
+
+10) Comando “ultra rápido” (recomendado para ti)
+------------------------------------------------
+Crea backend\run_backend.bat con:
+
+  @echo off
+  cd /d %~dp0
+  .\.venv\Scripts\python.exe app.py
+  pause
+
+Doble click y listo.
+

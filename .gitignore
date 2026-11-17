@@ -27,3 +27,19 @@ Thumbs.db
 # -----------------------------------------------------------------
 frontend/*.html.bk
 frontend/*este es ultimo y corrupto.html.bk
+# Entorno de Python de la aplicación (se reinstala, no se sube)
+# ------------------------------------------------------------
+.venv/
+backend/.venv/
+
+# Copias de seguridad y comprimidos
+# ---------------------------------
+*.bk
+*.bk2
+*.bk3
+*.zip
+
+# Otros que no son parte de la herramienta
+# ----------------------------------------
+boot.rom
+test_ts/

@@ -1,4 +1,4 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="es">
 
 <head>
@@ -72,6 +72,497 @@
             return icons[name] || icons.folder;
         };
 
+        // =====================================================================
+        // Pestaña "Especiales": destinos inteligentes (autores, compañías,
+        // concursos, selecciones, sagas...) + sustitución de versiones + espejo FE->TS
+        // =====================================================================
+        // =====================================================================
+        // Pestaña "Copia rápida": tú decides dónde va cada archivo o bloque.
+        // Buscador de carpetas + favoritos/recientes; FE añade su TS sola; la
+        // subcarpeta exacta (letra, año, TAPs, rango) se calcula por archivo.
+        // =====================================================================
+        const qNorm = (s) => (s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+        const destKey = (d) => `${d.fe || ''}|${d.ts || ''}|${d.fe_dir || ''}|${d.ts_dir || ''}`;
+        const lastSeg = (p) => (p || '').split('/').pop();
+        const destLabel = (d) => {
+            const sem = d.fe || d.ts, fixed = d.fe ? d.fe_dir : d.ts_dir;
+            if (fixed && sem && fixed.startsWith(sem + '/')) return `${lastSeg(sem)}/${fixed.slice(sem.length + 1)}`;
+            return lastSeg(sem);
+        };
+        const destKind = (d) => (d.fe && d.ts) ? 'FE+TS' : (d.fe ? 'FE' : 'TS');
+
+        class QuickBoundary extends React.Component {
+            constructor(props) { super(props); this.state = { error: null }; }
+            static getDerivedStateFromError(error) { return { error }; }
+            componentDidCatch(error, info) { console.error('[Copia rápida]', error, info); }
+            render() {
+                if (this.state.error) {
+                    return (
+                        <div className="p-4 bg-red-900/30 border border-red-500 rounded text-sm text-red-300">
+                            <p className="font-bold mb-2">La pestaña Copia rápida ha fallado al mostrar los datos.</p>
+                            <p className="mb-2 break-all">{String(this.state.error && (this.state.error.stack || this.state.error.message || this.state.error))}</p>
+                            <button onClick={() => this.setState({ error: null })} className="px-3 py-1 bg-gray-700 hover:bg-gray-600 rounded text-xs">Reintentar</button>
+                        </div>
+                    );
+                }
+                return this.props.children;
+            }
+        }
+
+        function QuickTab() {
+            const [st, setSt] = useState(null);
+            const [src, setSrc] = useState('TEMP');
+            const [files, setFiles] = useState([]);
+            const [fileFilter, setFileFilter] = useState('');
+            const [checked, setChecked] = useState({});
+            const [lastClicked, setLastClicked] = useState(null);
+            const [folders, setFolders] = useState(null);
+            const [searchColl, setSearchColl] = useState('FE');
+            const [query, setQuery] = useState('');
+            const [hi, setHi] = useState(0);
+            const [openSub, setOpenSub] = useState({});
+            const [subCache, setSubCache] = useState({});
+            const [editDir, setEditDir] = useState({});
+            const [assign, setAssign] = useState({});
+            const [prefs, setPrefs] = useState({ favorites: [], recents: [] });
+            const [plan, setPlan] = useState(null);
+            const [planSel, setPlanSel] = useState({});
+            const [planDirs, setPlanDirs] = useState({});
+            const [planRemoveOld, setPlanRemoveOld] = useState({});
+            const [report, setReport] = useState(null);
+            const [busy, setBusy] = useState(false);
+            const [msg, setMsg] = useState(null);
+            const [err, setErr] = useState(null);
+            const searchRef = useRef(null);
+            const [oldBackend, setOldBackend] = useState(false);
+            const QUICK_VERSION = 'copia-rapida-v3';
+
+            // ---------- carga ----------
+            const loadStatus = async () => {
+                try { const r = await fetch(`${API_BASE}/smart/status`); setSt(await r.json()); } catch (e) { setErr(e.message); }
+            };
+            const loadFiles = async (s = src) => {
+                try {
+                    const r = await fetch(`${API_BASE}/quick/files?src=${s}`); const d = await r.json();
+                    const list = Array.isArray(d.files) ? d.files : [];
+                    setFiles(list);
+                    if (!d.success && d.error) setErr(d.error);
+                } catch (e) { setErr(e.message); }
+            };
+            const loadFolders = async () => {
+                try {
+                    const r = await fetch(`${API_BASE}/quick/folders`); const d = await r.json();
+                    if (!d.success) return;
+                    const prep = (arr) => (arr || []).map(x => ({ ...x, q: qNorm(x.p), ql: qNorm(lastSeg(x.p)), depth: x.p.split('/').length }));
+                    setFolders({ FE: prep(d.FE), TS: prep(d.TS) });
+                } catch (e) { setErr(e.message); }
+            };
+            const loadPrefs = async () => {
+                try { const r = await fetch(`${API_BASE}/quick/prefs`); const d = await r.json(); setPrefs({ favorites: d.favorites || [], recents: d.recents || [] }); } catch (e) { }
+            };
+            const savePrefs = (p) => {
+                setPrefs(p);
+                fetch(`${API_BASE}/quick/prefs`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(p) }).catch(() => { });
+            };
+
+            useEffect(() => {
+                loadStatus(); loadFiles(); loadPrefs();
+                fetch(`${API_BASE}/config`).then(r => r.json()).then(c => {
+                    setOldBackend(((c && c.feature_flags) || {}).smart !== QUICK_VERSION);
+                }).catch(() => { });
+            }, []);
+            useEffect(() => {
+                if (!st) return;
+                if (st.status === 'loading' || st.status === 'building' || st.status === 'empty') {
+                    const t = setTimeout(loadStatus, 1500);
+                    return () => clearTimeout(t);
+                }
+                if (st.status === 'ready' && !folders) loadFolders();
+            }, [st]);
+
+            const ready = st && st.status === 'ready' && folders;
+
+            // ---------- archivos ----------
+            const visibleFiles = files.filter(f => !fileFilter || qNorm(f.name).includes(qNorm(fileFilter)));
+            const checkedNames = files.filter(f => checked[f.name]).map(f => f.name);
+            const clickFile = (e, name, i) => {
+                const c = { ...checked };
+                if (e.shiftKey && lastClicked !== null) {
+                    const a = Math.min(lastClicked, i), b = Math.max(lastClicked, i);
+                    const val = !checked[name];
+                    for (let k = a; k <= b; k++) if (visibleFiles[k]) c[visibleFiles[k].name] = val;
+                } else {
+                    c[name] = !checked[name];
+                }
+                setChecked(c); setLastClicked(i);
+            };
+            const checkAll = (mode) => {
+                const c = {};
+                visibleFiles.forEach(f => {
+                    if (mode === 'all') c[f.name] = true;
+                    if (mode === 'unassigned') c[f.name] = !(assign[f.name] || []).length;
+                });
+                if (mode !== 'none' && mode !== 'all' && mode !== 'unassigned') return;
+                setChecked(c); setLastClicked(null);
+            };
+
+            // ---------- destinos ----------
+            const toggleDest = (d) => {
+                setMsg(null);
+                if (!checkedNames.length) { setMsg('Marca primero uno o varios archivos a la izquierda.'); return; }
+                const k = destKey(d);
+                const allHave = checkedNames.every(n => (assign[n] || []).some(x => destKey(x) === k));
+                const na = { ...assign };
+                checkedNames.forEach(n => {
+                    const cur = (na[n] || []).filter(x => destKey(x) !== k);
+                    na[n] = allHave ? cur : [...cur, d];
+                });
+                setAssign(na);
+                if (!allHave) {
+                    const rec = [d, ...(prefs.recents || []).filter(x => destKey(x) !== k)].slice(0, 12);
+                    savePrefs({ ...prefs, recents: rec });
+                    setMsg(`${destLabel(d)} (${destKind(d)}) → ${checkedNames.length} archivo(s)`);
+                } else {
+                    setMsg(`Quitado ${destLabel(d)} de ${checkedNames.length} archivo(s)`);
+                }
+            };
+            const removeDestFromFile = (name, k) => setAssign({ ...assign, [name]: (assign[name] || []).filter(x => destKey(x) !== k) });
+            const clearCheckedDests = () => { const na = { ...assign }; checkedNames.forEach(n => { na[n] = []; }); setAssign(na); };
+            const isFav = (d) => (prefs.favorites || []).some(x => destKey(x) === destKey(d));
+            const toggleFav = (d) => {
+                const k = destKey(d);
+                const fav = isFav(d) ? prefs.favorites.filter(x => destKey(x) !== k) : [...(prefs.favorites || []), d];
+                savePrefs({ ...prefs, favorites: fav });
+            };
+            const itemToDest = (it, dir) => searchColl === 'FE'
+                ? (dir ? { fe: it.p, ts: it.ts || null, fe_dir: dir } : { fe: it.p, ts: it.ts || null })
+                : (dir ? { fe: null, ts: it.p, ts_dir: dir } : { fe: null, ts: it.p });
+            const toggleSub = async (it) => {
+                const key = `${searchColl}|${it.p}`;
+                const open = !openSub[key];
+                setOpenSub({ ...openSub, [key]: open });
+                if (open && !subCache[key]) {
+                    try {
+                        const r = await fetch(`${API_BASE}/quick/subdirs?coll=${searchColl}&sem=${encodeURIComponent(it.p)}`);
+                        if (!r.ok) throw new Error('old');
+                        const d = await r.json();
+                        if (!Array.isArray(d.items)) throw new Error('old');
+                        setSubCache((c) => ({ ...c, [key]: d.items }));
+                    } catch (e) {
+                        setOpenSub((o) => ({ ...o, [key]: false }));
+                        setOldBackend(true);
+                    }
+                }
+            };
+
+            // ---------- búsqueda ----------
+            let results = [];
+            if (folders && query.trim()) {
+                const toks = qNorm(query).split(' ').filter(Boolean);
+                results = (folders[searchColl] || []).filter(x => toks.every(t => x.q.includes(t)));
+                results.sort((a, b) => {
+                    const al = toks.every(t => a.ql.includes(t)) ? 0 : 1, bl = toks.every(t => b.ql.includes(t)) ? 0 : 1;
+                    if (al !== bl) return al - bl;
+                    if (a.depth !== b.depth) return a.depth - b.depth;
+                    return (b.n || 0) - (a.n || 0);
+                });
+                results = results.slice(0, 80);
+            }
+            const onSearchKey = (e) => {
+                if (e.key === 'ArrowDown') { e.preventDefault(); setHi(Math.min(hi + 1, Math.max(0, results.length - 1))); }
+                else if (e.key === 'ArrowUp') { e.preventDefault(); setHi(Math.max(hi - 1, 0)); }
+                else if (e.key === 'Enter' && results[hi]) { e.preventDefault(); toggleDest(itemToDest(results[hi])); }
+                else if (e.key === 'Escape') { setQuery(''); }
+            };
+
+            // ---------- revisar y copiar ----------
+            const assignedFiles = files.filter(f => (assign[f.name] || []).length);
+            const totalDests = assignedFiles.reduce((a, f) => a + (assign[f.name] || []).reduce((b, d) => b + (d.fe ? 1 : 0) + (d.ts ? 1 : 0), 0), 0);
+            const rowKey = (r, i) => `${i}|${r.filename}|${r.collection}|${r.sem}`;
+
+            const review = async () => {
+                setBusy(true); setErr(null); setReport(null);
+                try {
+                    const assignments = assignedFiles.map(f => ({ filename: f.name, dests: assign[f.name] }));
+                    const r = await fetch(`${API_BASE}/quick/plan`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ src, assignments }) });
+                    const d = await r.json();
+                    if (!d.success) { setErr(d.error || 'Error preparando la copia'); return; }
+                    const rows = Array.isArray(d.rows) ? d.rows : [];
+                    const s = {}, dd = {}, ro = {};
+                    rows.forEach((row, i) => { const k = rowKey(row, i); s[k] = true; dd[k] = row.dir || ''; ro[k] = !!row.replace_checked; });
+                    setPlanSel(s); setPlanDirs(dd); setPlanRemoveOld(ro);
+                    setPlan({ rows, targets: d.targets || {} });
+                } catch (e) { setErr(e.message); } finally { setBusy(false); }
+            };
+
+            const runCopy = async () => {
+                const rows = plan?.rows || [];
+                const actions = [];
+                rows.forEach((row, i) => {
+                    const k = rowKey(row, i);
+                    if (!planSel[k]) return;
+                    const dir = (planDirs[k] || row.dir || '').trim();
+                    if (row.kind === 'folder') actions.push({ type: 'add_folder', collection: row.collection, dir, filename: row.filename });
+                    else if (row.status === 'replace' && planRemoveOld[k]) actions.push({ type: 'replace', collection: row.collection, dir, filename: row.filename, old_name: row.old_name });
+                    else actions.push({ type: 'add', collection: row.collection, dir, filename: row.filename });
+                });
+                if (!actions.length) return;
+                setBusy(true); setErr(null);
+                try {
+                    const r = await fetch(`${API_BASE}/smart/execute`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ src, actions }) });
+                    const d = await r.json();
+                    const done = new Set(actions.map(a => a.filename));
+                    const na = { ...assign }; done.forEach(n => { delete na[n]; });
+                    setAssign(na); setChecked({});
+                    setReport(d); setPlan(null);
+                } catch (e) { setErr(e.message); } finally { setBusy(false); }
+            };
+
+            const collBadge = (c) => <span className={`px-1 rounded text-[10px] font-bold ${c === 'FE' ? 'bg-blue-600' : c === 'TS' ? 'bg-cyan-600' : 'bg-purple-600'}`}>{c}</span>;
+            const chip = (d, onClick, extra) => (
+                <button key={destKey(d)} onClick={onClick} title={`${d.fe ? 'FE: ' + d.fe : ''}${d.fe && d.ts ? '\n' : ''}${d.ts ? 'TS: ' + d.ts : ''}`}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-gray-700 hover:bg-gray-600 text-xs max-w-[220px]">
+                    <span className="truncate">{destLabel(d)}</span><span className="text-[10px] text-gray-400 shrink-0">{destKind(d)}</span>{extra}
+                </button>
+            );
+
+            // ================= VISTA: REVISAR =================
+            if (plan) {
+                const rows = plan.rows || [];
+                const byFile = {};
+                rows.forEach((row, i) => { (byFile[row.filename] = byFile[row.filename] || []).push({ row, i }); });
+                const nCopy = rows.filter((row, i) => planSel[rowKey(row, i)]).length;
+                return (
+                    <div className="h-full flex flex-col overflow-hidden bg-black/30 border border-purple-500/30 rounded p-3">
+                        <div className="flex items-center gap-2 mb-3 shrink-0">
+                            <h2 className="font-bold">Revisar antes de copiar</h2>
+                            <span className="text-xs text-gray-400">Cada copia va a {(plan.targets?.FE || ['LOCAL']).join(' + ')}</span>
+                            <div className="flex-1" />
+                            <button onClick={() => setPlan(null)} className="px-3 py-1.5 bg-gray-700 hover:bg-gray-600 rounded text-sm">← Volver</button>
+                            <button onClick={runCopy} disabled={busy || !nCopy} className={`px-4 py-1.5 rounded font-bold text-sm ${!nCopy ? 'bg-gray-600' : 'bg-green-600 hover:bg-green-500'}`}>{busy ? 'Copiando...' : `Copiar ahora (${nCopy})`}</button>
+                        </div>
+                        {err && <div className="p-2 mb-2 bg-red-900/30 border border-red-500 rounded text-sm text-red-400 shrink-0">{err}</div>}
+                        <div className="flex-1 overflow-y-auto space-y-2 pr-1">
+                            {Object.keys(byFile).map(fn => (
+                                <div key={fn} className="p-2 rounded bg-gray-800/50 border border-gray-700 text-xs">
+                                    <div className="font-medium text-white mb-1 break-all">
+                                        {byFile[fn][0]?.row?.kind === 'folder' ? <span className="text-yellow-300">📁 {fn} <span className="text-gray-400 font-normal">— se copia la carpeta entera, con todo su contenido, dentro de:</span></span> : fn}
+                                    </div>
+                                    {byFile[fn].map(({ row, i }) => {
+                                        const k = rowKey(row, i);
+                                        return (
+                                            <div key={k} className="flex items-start gap-2 py-0.5">
+                                                <input type="checkbox" className="mt-1" checked={!!planSel[k]} onChange={() => setPlanSel({ ...planSel, [k]: !planSel[k] })} />
+                                                <span className="mt-0.5">{collBadge(row.collection)}</span>
+                                                <span className="flex-1 min-w-0">
+                                                    {row.status === 'overwrite' && <span className="inline-block mb-0.5 px-1.5 rounded bg-orange-700 text-[10px] font-bold">SE SOBRESCRIBE</span>}
+                                                    {(() => {
+                                                            const cur = planDirs[k] ?? row.dir ?? '';
+                                                            const choices = Array.isArray(row.choices) ? row.choices : [];
+                                                            const opts = choices.includes(cur) ? choices : [cur, ...choices];
+                                                            if (editDir[k] || opts.length <= 1) {
+                                                                return (
+                                                                    <span className="flex gap-1">
+                                                                        <input value={cur} onChange={(e) => setPlanDirs({ ...planDirs, [k]: e.target.value })} className="flex-1 min-w-0 px-1 py-0.5 bg-gray-900 border border-gray-700 rounded text-gray-200" />
+                                                                        {opts.length > 1 && <button onClick={() => setEditDir({ ...editDir, [k]: false })} className="px-1.5 bg-gray-700 rounded" title="Elegir de la lista">▾</button>}
+                                                                    </span>
+                                                                );
+                                                            }
+                                                            return (
+                                                                <span className="flex gap-1">
+                                                                    <select value={cur} onChange={(e) => setPlanDirs({ ...planDirs, [k]: e.target.value })} className="flex-1 min-w-0 px-1 py-0.5 bg-gray-900 border border-gray-700 rounded text-gray-200">
+                                                                        {opts.map(o => <option key={o} value={o}>{o}</option>)}
+                                                                    </select>
+                                                                    <button onClick={() => setEditDir({ ...editDir, [k]: true })} className="px-1.5 bg-gray-700 rounded" title="Escribir otra ruta">✎</button>
+                                                                </span>
+                                                            );
+                                                        })()}
+                                                    {row.status === 'replace' && (
+                                                        <label className="flex items-center gap-1 mt-0.5 text-orange-300 cursor-pointer">
+                                                            <input type="checkbox" checked={!!planRemoveOld[k]} onChange={() => setPlanRemoveOld({ ...planRemoveOld, [k]: !planRemoveOld[k] })} />
+                                                            quitar la versión anterior: {row.old_name} {row.old_version || row.new_version ? `(${row.old_version || '?'} → ${row.new_version || '?'})` : ''}
+                                                        </label>
+                                                    )}
+                                                    {(row.warnings || []).map((w, n) => <span key={n} className="block text-yellow-400">⚠ {w}</span>)}
+                                                </span>
+                                            </div>
+                                        );
+                                    })}
+                                </div>
+                            ))}
+                        </div>
+                    </div>
+                );
+            }
+
+            // ================= VISTA: ELEGIR =================
+            return (
+                <div className="h-full flex flex-col overflow-hidden bg-black/30 border border-purple-500/30 rounded p-3">
+                    <div className="flex items-center gap-2 mb-2 shrink-0">
+                        <h2 className="font-bold flex items-center gap-2"><Icon name="copy" className="w-4 h-4 text-pink-400" />Copia rápida</h2>
+                        <span className="text-xs text-gray-400">Marca archivos o carpetas a la izquierda y haz clic en las carpetas de destino a la derecha.</span>
+                        <div className="flex-1" />
+                        {st && st.status !== 'ready' && <span className="text-xs text-yellow-300 flex items-center gap-1"><Icon name="loader" className="w-3 h-3" />{st.status === 'error' ? `Error: ${st.error}` : (st.progress || 'Leyendo carpetas...')}</span>}
+                        {st && st.status === 'ready' && (st.dirty || st.stale_version) && <span className="text-xs text-yellow-400">Has cambiado carpetas por otra vía:</span>}
+                        <button onClick={async () => { await fetch(`${API_BASE}/smart/rebuild`, { method: 'POST' }); setFolders(null); loadStatus(); }} className="px-2 py-1 bg-gray-700 hover:bg-gray-600 rounded text-xs" title="Volver a leer las carpetas de FE y TS">↻ Releer carpetas</button>
+                    </div>
+
+                    {oldBackend && (
+                        <div className="p-2 mb-2 bg-yellow-900/40 border border-yellow-500 rounded text-sm text-yellow-200 shrink-0">
+                            El servidor (la ventana negra) sigue funcionando con la versión anterior, por eso faltan opciones como elegir subcarpetas.
+                            Ciérralo del todo, vuelve a abrir <b>run_backend.bat</b> y recarga esta página con Ctrl+F5.
+                        </div>
+                    )}
+                    {err && <div className="p-2 mb-2 bg-red-900/30 border border-red-500 rounded text-sm text-red-400 shrink-0">{err}</div>}
+                    {report && (
+                        <div className="mb-2 p-2 bg-green-900/20 border border-green-700/40 rounded text-xs max-h-40 overflow-y-auto shrink-0">
+                            <div className="flex items-center">
+                                <span className="font-bold text-green-400">Hecho: {report.done_actions} destinos, {report.ok_ops} copias OK{report.err_ops ? `, ${report.err_ops} errores` : ''}{report.log_file ? ` · log: ${report.log_file}` : ''}</span>
+                                <div className="flex-1" /><button onClick={() => setReport(null)} className="text-gray-400 hover:text-white">✕</button>
+                            </div>
+                            {report.backup_dir && <div className="text-gray-400">Versiones anteriores guardadas en: {report.backup_dir}</div>}
+                            {(report.report || []).map((l, i) => <div key={i} className={l.startsWith('✗') ? 'text-red-400' : 'text-gray-300'}>{l}</div>)}
+                        </div>
+                    )}
+
+                    <div className="flex-1 flex gap-3 min-h-0">
+                        {/* ---------- ARCHIVOS ---------- */}
+                        <div className="w-5/12 flex flex-col bg-gray-800/30 rounded border border-blue-500/30 min-h-0">
+                            <div className="p-2 border-b border-blue-500/30 flex items-center gap-1 shrink-0">
+                                {['TEMP', 'CONV'].map(s => <button key={s} onClick={() => { setSrc(s); setChecked({}); setAssign({}); loadFiles(s); }} className={`px-2 py-0.5 rounded text-xs font-bold ${src === s ? 'bg-blue-600' : 'bg-gray-700'}`}>{s}</button>)}
+                                <button onClick={() => loadFiles()} className="px-2 py-0.5 bg-gray-700 rounded text-xs" title="Refrescar">↻</button>
+                                <input value={fileFilter} onChange={(e) => setFileFilter(e.target.value)} placeholder="Filtrar archivos..." className="flex-1 min-w-0 px-2 py-0.5 bg-gray-900 border border-gray-700 rounded text-xs" />
+                            </div>
+                            <div className="px-2 py-1 border-b border-gray-700 flex items-center gap-1 text-xs shrink-0">
+                                <span className="text-gray-400">{checkedNames.length}/{files.length} marcados</span>
+                                <div className="flex-1" />
+                                <button onClick={() => checkAll('all')} className="px-1.5 py-0.5 bg-gray-700 hover:bg-gray-600 rounded">Todos</button>
+                                <button onClick={() => checkAll('unassigned')} className="px-1.5 py-0.5 bg-gray-700 hover:bg-gray-600 rounded">Sin destino</button>
+                                <button onClick={() => checkAll('none')} className="px-1.5 py-0.5 bg-gray-700 hover:bg-gray-600 rounded">Ninguno</button>
+                            </div>
+                            <div className="flex-1 overflow-y-auto p-1 space-y-0.5 select-none">
+                                {visibleFiles.length === 0 && <div className="text-center text-gray-500 text-xs py-6">No hay archivos ni carpetas en {src}</div>}
+                                {visibleFiles.map((f, i) => {
+                                    const ds = assign[f.name] || [];
+                                    const on = !!checked[f.name];
+                                    return (
+                                        <div key={f.name} onClick={(e) => clickFile(e, f.name, i)} className={`px-1.5 py-1 rounded text-xs cursor-pointer border ${on ? 'bg-blue-600/30 border-blue-500' : 'border-transparent hover:bg-gray-700/50'}`}>
+                                            <div className="flex items-center gap-2">
+                                                <input type="checkbox" readOnly checked={on} className="pointer-events-none" />
+                                                {f.type === 'folder' && <Icon name="folder" className="w-4 h-4 text-yellow-400 shrink-0" />}
+                                                <span className={`flex-1 break-all ${f.type === 'folder' ? 'text-yellow-200 font-medium' : 'text-gray-200'}`}>{f.name}</span>
+                                                {f.type === 'folder' && <span className="text-[10px] text-gray-400 shrink-0">{f.files} archivos</span>}
+                                            </div>
+                                            {ds.length > 0 && (
+                                                <div className="flex flex-wrap gap-1 mt-1 ml-5" onClick={(e) => e.stopPropagation()}>
+                                                    {ds.map(d => chip(d, () => removeDestFromFile(f.name, destKey(d)), <span className="text-red-400 ml-0.5">✕</span>))}
+                                                </div>
+                                            )}
+                                        </div>
+                                    );
+                                })}
+                            </div>
+                            <div className="p-2 border-t border-gray-700 text-[11px] text-gray-500 shrink-0">Clic marca/desmarca · Mayús+clic marca un bloque</div>
+                        </div>
+
+                        {/* ---------- DESTINOS ---------- */}
+                        <div className="flex-1 flex flex-col bg-gray-800/30 rounded border border-cyan-500/30 min-h-0">
+                            <div className="p-2 border-b border-cyan-500/30 shrink-0">
+                                <div className="flex items-center gap-2">
+                                    <input ref={searchRef} autoFocus value={query} onChange={(e) => { setQuery(e.target.value); setHi(0); }} onKeyDown={onSearchKey}
+                                        placeholder={ready ? 'Busca la carpeta: mojon, agd, plataformas, csscgc, dizzy...' : 'Leyendo carpetas...'} disabled={!ready}
+                                        className="flex-1 px-3 py-2 bg-gray-900 border border-gray-600 rounded text-sm" />
+                                    <div className="flex gap-1">
+                                        {['FE', 'TS'].map(c => <button key={c} onClick={() => { setSearchColl(c); setHi(0); }} title={c === 'FE' ? 'Buscar en FE (añade TS sola)' : 'Buscar solo en TS'} className={`px-2 py-1 rounded text-xs font-bold ${searchColl === c ? (c === 'FE' ? 'bg-blue-600' : 'bg-cyan-600') : 'bg-gray-700'}`}>{c}</button>)}
+                                    </div>
+                                </div>
+                                {msg && <div className="mt-1 text-xs text-green-300">{msg}</div>}
+                            </div>
+
+                            <div className="flex-1 overflow-y-auto p-1 min-h-0">
+                                {query.trim() && results.length === 0 && <div className="text-xs text-gray-500 p-3">Ninguna carpeta contiene "{query}".</div>}
+                                {results.map((it, i) => {
+                                    const d = itemToDest(it);
+                                    const k = destKey(d);
+                                    const nHave = checkedNames.filter(n => (assign[n] || []).some(x => destKey(x) === k)).length;
+                                    const parts = it.p.split('/');
+                                    const row = (
+                                        <div onMouseEnter={() => setHi(i)} onClick={() => toggleDest(d)}
+                                            className={`px-2 py-1 rounded text-xs cursor-pointer flex items-start gap-2 ${i === hi ? 'bg-cyan-700/40' : 'hover:bg-gray-700/50'} ${nHave && nHave === checkedNames.length ? 'border-l-4 border-green-500' : ''}`}>
+                                            <button onClick={(e) => { e.stopPropagation(); toggleFav(d); }} className={`shrink-0 ${isFav(d) ? 'text-yellow-400' : 'text-gray-600 hover:text-yellow-300'}`} title="Favorito">★</button>
+                                            <span className="flex-1 min-w-0">
+                                                <span className="text-gray-500">{parts.slice(0, -1).join(' › ')}{parts.length > 1 ? ' › ' : ''}</span>
+                                                <span className="text-white font-bold">{parts[parts.length - 1]}</span>
+                                                <span className="text-gray-500"> ({it.n || 0})</span>
+                                                {searchColl === 'FE' && (
+                                                    it.ts
+                                                        ? <span className="block text-[11px] text-cyan-400/80 truncate">+ TS: {it.ts}{it.k === 'parecida' ? '  (nombre parecido)' : ''}</span>
+                                                        : <span className="block text-[11px] text-yellow-500">sin carpeta equivalente en TS: solo FE (búscala en TS si la quieres)</span>
+                                                )}
+                                            </span>
+                                            {nHave > 0 && <span className="text-[10px] text-green-400 shrink-0">✓ {nHave}</span>}
+                                            {(it.s === undefined || it.s > 0) && (
+                                                <button onClick={(e) => { e.stopPropagation(); toggleSub(it); }} className="shrink-0 px-1.5 py-0.5 rounded bg-gray-700 hover:bg-gray-600 text-[10px]" title="Elegir una subcarpeta concreta (letra, año, rango...)">
+                                                    {openSub[`${searchColl}|${it.p}`] ? '▴' : '▾'} {it.s === undefined ? '' : it.s} subcarpetas
+                                                </button>
+                                            )}
+                                        </div>
+                                    );
+                                    const subKey = `${searchColl}|${it.p}`;
+                                    const subs = openSub[subKey] ? (subCache[subKey] || null) : null;
+                                    return (
+                                        <React.Fragment key={it.p}>
+                                            {row}
+                                            {openSub[subKey] && (
+                                                <div className="ml-8 mb-1 flex flex-wrap gap-1">
+                                                    {!subs && <span className="text-xs text-gray-500">cargando...</span>}
+                                                    {(subs || []).map(sd => {
+                                                        const dd = itemToDest(it, sd.d);
+                                                        const kk = destKey(dd);
+                                                        const have = checkedNames.length > 0 && checkedNames.every(n => (assign[n] || []).some(x => destKey(x) === kk));
+                                                        return (
+                                                            <button key={sd.d} onClick={() => toggleDest(dd)} title={sd.d}
+                                                                className={`px-2 py-0.5 rounded text-xs ${have ? 'bg-green-700' : 'bg-gray-700 hover:bg-gray-600'}`}>
+                                                                {sd.rel} <span className="text-gray-400">({sd.n})</span>
+                                                            </button>
+                                                        );
+                                                    })}
+                                                </div>
+                                            )}
+                                        </React.Fragment>
+                                    );
+                                })}
+                                {!query.trim() && (
+                                    <div className="p-2 space-y-3 text-xs">
+                                        <div>
+                                            <div className="text-gray-400 mb-1">★ Favoritos {(prefs.favorites || []).length === 0 && <span className="text-gray-600">(pulsa la estrella de una carpeta para añadirla)</span>}</div>
+                                            <div className="flex flex-wrap gap-1">{(prefs.favorites || []).map(d => chip(d, () => toggleDest(d)))}</div>
+                                        </div>
+                                        <div>
+                                            <div className="text-gray-400 mb-1">Recientes</div>
+                                            <div className="flex flex-wrap gap-1">{(prefs.recents || []).map(d => chip(d, () => toggleDest(d)))}</div>
+                                        </div>
+                                        <div className="text-gray-600 pt-2 border-t border-gray-800">
+                                            Escribe parte del nombre de la carpeta (varias palabras valen: "temat plata"). ↑↓ para moverte, Enter para asignar.
+                                            Al elegir una carpeta de FE se añade sola la de TS; la subcarpeta de letra, año, TAPs o rango se calcula para cada archivo.
+                                            Volver a pulsar una carpeta la quita de los archivos marcados.
+                                        </div>
+                                    </div>
+                                )}
+                            </div>
+
+                            <div className="p-2 border-t border-gray-700 flex items-center gap-2 shrink-0">
+                                <span className="text-xs text-gray-400">{assignedFiles.length} archivo(s) con destino · {totalDests} copias</span>
+                                {checkedNames.length > 0 && <button onClick={clearCheckedDests} className="px-2 py-1 bg-gray-700 hover:bg-gray-600 rounded text-xs">Quitar destinos de los marcados</button>}
+                                <div className="flex-1" />
+                                <button onClick={review} disabled={busy || !assignedFiles.length} className={`px-4 py-1.5 rounded font-bold text-sm ${!assignedFiles.length ? 'bg-gray-600' : 'bg-green-600 hover:bg-green-500'}`}>{busy ? '...' : 'Revisar y copiar →'}</button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            );
+        }
+
         function App() {
             const [activeTab, setActiveTab] = useState('explorer');
             const [feStructure, setFeStructure] = useState(null);
@@ -95,6 +586,7 @@
             const [rightLoading, setRightLoading] = useState(false);
             const [rightSelected, setRightSelected] = useState([]);
             const [tempFiles, setTempFiles] = useState([]);
+            const [stageSource, setStageSource] = useState('TEMP'); // staging: TEMP o CONV
             const [rules, setRules] = useState([]);
             const [error, setError] = useState(null);
             const [success, setSuccess] = useState(null);
@@ -126,16 +618,49 @@
             const [searchQuery, setSearchQuery] = useState('');
             const [searchResults, setSearchResults] = useState([]);
             const [searching, setSearching] = useState(false);
+            const [searchShowCRC, setSearchShowCRC] = useState(false);
+            const [searchCrcMap, setSearchCrcMap] = useState({});
+            const [searchCrcLoading, setSearchCrcLoading] = useState(false);
+            const [searchDiscord, setSearchDiscord] = useState({ sameNameDiffCRC: [], sameCRCDiffName: [] });
+            const [searchShowDiscord, setSearchShowDiscord] = useState(true);
+            const [searchMinorityMap, setSearchMinorityMap] = useState({});
+            const [searchReplaceBusy, setSearchReplaceBusy] = useState(false);
+
             // Update package
             const [updateStatus, setUpdateStatus] = useState({ running: false, progress: '', done: false, error: null });
             const [updateResults, setUpdateResults] = useState([]);
             const [updateTargetCollection, setUpdateTargetCollection] = useState('TS');
             const [updatePreview, setUpdatePreview] = useState(null);
+            const [updateSelectedFiles, setUpdateSelectedFiles] = useState([]);
+
+            // Convertir
+            const [convertCollection, setConvertCollection] = useState('FE');
+            const [convertPath, setConvertPath] = useState([]);
+            const [convertItems, setConvertItems] = useState([]);
+            const [convertLoading, setConvertLoading] = useState(false);
+            const [convertSelected, setConvertSelected] = useState([]); // full_path[]
+            const [convertFilter, setConvertFilter] = useState('');
+            const [convertRunning, setConvertRunning] = useState(false);
+            const [convertResults, setConvertResults] = useState([]);
+            const [convertLogPath, setConvertLogPath] = useState('');
+            const [convertLogText, setConvertLogText] = useState('');
+
+            // Sustituir
+            const [subTargetName, setSubTargetName] = useState('');
+            const [subMatches, setSubMatches] = useState([]);
+            const [subSelectedTargets, setSubSelectedTargets] = useState([]); // full_path[]
+            const [subSourcePath, setSubSourcePath] = useState(''); // full_path (preferiblemente CONV)
+            const [subTempFilter, setSubTempFilter] = useState('');
+            const [subRunning, setSubRunning] = useState(false);
+            const [subLogPath, setSubLogPath] = useState('');
+            const [subLogText, setSubLogText] = useState('');
+
             // Estados para TEMP (copia a FE/TS reales)
             const [tempStatus, setTempStatus] = useState({ running: false, progress: '', done: false, error: null });
             const [tempResults, setTempResults] = useState([]);
             const [tempTargetCollection, setTempTargetCollection] = useState('TS');
             const [tempPreview, setTempPreview] = useState(null);
+            const [tempSelectedFiles, setTempSelectedFiles] = useState([]);
             const [browserPath, setBrowserPath] = useState([]);
             const [browserFolders, setBrowserFolders] = useState([]);
             const [browserCollection, setBrowserCollection] = useState('FE');
@@ -163,7 +688,7 @@
 
             // Compresión
             const [compressCollection, setCompressCollection] = useState('FE');
-            const [compressDestPath, setCompressDestPath] = useState('C:\\ZX\\Backups');
+            const [compressDestPath, setCompressDestPath] = useState('C:\\ZX\\TOSEC\\Backups');
             const [compressVolumeSize, setCompressVolumeSize] = useState(3900);
             const [compressFormat, setCompressFormat] = useState('zip');
             const [compressing, setCompressing] = useState(false);
@@ -230,9 +755,33 @@
                 finally { setLoading(false); }
             };
 
-            const loadTempFiles = async () => { try { const r = await fetch(`${API_BASE}/temp/scan`); const d = await r.json(); setTempFiles(d.files || []); } catch (err) { setError(err.message); } };
+            const loadTempFiles = async () => {
+                try {
+                    const r = await fetch(`${API_BASE}/temp/scan?src=${stageSource}`);
+                    const d = await r.json();
+                    setTempFiles(d.files || []);
+                } catch (err) {
+                    setError(err.message);
+                }
+            };
+
+            // Auto-refresco: al cambiar TEMP/CONV, refrescar listado automáticamente
+            useEffect(() => {
+                if (activeTab === 'temp' || activeTab === 'update') {
+                    loadTempFiles();
+                }
+            }, [stageSource, activeTab]);
+
             
-            // Búsqueda universal
+            
+
+            // Cargar navegador de Convertir
+            useEffect(() => {
+                if (activeTab === 'convert') {
+                    loadPanelContents(convertCollection, convertPath, setConvertItems, setConvertLoading);
+                }
+            }, [activeTab, convertCollection, convertPath]);
+// Búsqueda universal
             const performSearch = async (query) => {
                 if (!query || query.length < 2) return;
                 setSearching(true);
@@ -240,15 +789,281 @@
                     const r = await fetch(`${API_BASE}/search?q=${encodeURIComponent(query)}`);
                     const d = await r.json();
                     setSearchResults(d.results || []);
+                    setSearchDiscord({ sameNameDiffCRC: [], sameCRCDiffName: [] });
+        setSearchMinorityMap({});
+                    setSearchCrcMap({});
                 } catch (err) {
                     setError(err.message);
                 }
                 setSearching(false);
             };
-            
+
+const computeSearchCRC32 = async (paths) => {
+    if (!paths || paths.length === 0) return;
+    setSearchCrcLoading(true);
+    try {
+        for (let i = 0; i < paths.length; i += 50) {
+            const batch = paths.slice(i, i + 50);
+
+            setSearchCrcMap(prev => {
+                const next = { ...prev };
+                batch.forEach(p => { if (p && !next[p]) next[p] = { crc: null, loading: true, error: null }; });
+                return next;
+            });
+
+            const r = await fetch(`${API_BASE}/crc32`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ paths: batch })
+            });
+            const d = await r.json();
+            const ok = d.results || {};
+            const errs = d.errors || {};
+
+            setSearchCrcMap(prev => {
+                const next = { ...prev };
+                Object.entries(ok).forEach(([p, crc]) => { next[p] = { crc, loading: false, error: null }; });
+                Object.entries(errs).forEach(([p, error]) => { next[p] = { crc: null, loading: false, error: error || 'Error' }; });
+                return next;
+            });
+        }
+    } catch (err) {
+        setError(err.message);
+    }
+    setSearchCrcLoading(false);
+};
+
+useEffect(() => {
+    if (!showSearchModal) return;
+    if (!searchShowCRC) return;
+
+    const visible = (searchResults || []).slice(0, 200);
+    const paths = visible.map(r => r.full_path).filter(Boolean);
+    const missing = paths.filter(p => !searchCrcMap[p]);
+    if (missing.length === 0) return;
+
+    computeSearchCRC32(missing);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+}, [showSearchModal, searchShowCRC, searchResults]);
+
+const computeSearchDiscordances = () => {
+    try {
+        const visible = (searchResults || []).slice(0, 200);
+        const rows = visible
+            .map(r => ({
+                name: r.name,
+                nameKey: (r.name || '').trim().toLowerCase(),
+                collection: r.collection,
+                relative_path: r.relative_path,
+                full_path: r.full_path,
+                crc: searchCrcMap?.[r.full_path]?.crc || null,
+                error: searchCrcMap?.[r.full_path]?.error || null,
+            }))
+            .filter(x => x.full_path);
+
+        const okRaw = rows.filter(x => x.crc && !x.error);
+
+// Deduplicar por ruta (case-insensitive) para que los conteos de "rutas" sean correctos
+const ok = [];
+const seenPaths = new Set();
+for (const x of okRaw) {
+    const k = (x.full_path || '').toLowerCase();
+    if (!k) continue;
+    if (seenPaths.has(k)) continue;
+    seenPaths.add(k);
+    ok.push(x);
+}
+
+const nameMap
+ = new Map(); // nameKey -> {displayName, byCrc: Map(crc -> items)}
+        const crcMap = new Map();  // crc -> {byName: Map(nameKey -> {displayName, items})}
+
+        for (const it of ok) {
+            // name -> crc
+            if (!nameMap.has(it.nameKey)) {
+                nameMap.set(it.nameKey, { displayName: it.name, byCrc: new Map() });
+            }
+            const nEntry = nameMap.get(it.nameKey);
+            if (!nEntry.byCrc.has(it.crc)) nEntry.byCrc.set(it.crc, []);
+            nEntry.byCrc.get(it.crc).push(it);
+
+            // crc -> name
+            if (!crcMap.has(it.crc)) {
+                crcMap.set(it.crc, { byName: new Map() });
+            }
+            const cEntry = crcMap.get(it.crc);
+            if (!cEntry.byName.has(it.nameKey)) {
+                cEntry.byName.set(it.nameKey, { displayName: it.name, items: [] });
+            }
+            cEntry.byName.get(it.nameKey).items.push(it);
+        }
+
+        const minorityMap = {};
+
+                const sameNameDiffCRC = [];
+        for (const [nameKey, entry] of nameMap.entries()) {
+            if (entry.byCrc.size <= 1) continue;
+            const variants = Array.from(entry.byCrc.entries())
+                .map(([crc, items]) => ({
+                    crc,
+                    count: items.length,
+                    locations: items.map(x => ({ collection: x.collection, relative_path: x.relative_path, full_path: x.full_path }))
+                }))
+                .sort((a, b) => b.count - a.count);
+            const total = variants.reduce((s, v) => s + v.count, 0);
+
+            // Marcar como "minoría" los CRC que aparecen menos que el más frecuente (si no hay empate)
+            const maxCount = Math.max(...variants.map(v => v.count));
+            const minCount = Math.min(...variants.map(v => v.count));
+            if (maxCount > minCount) {
+                for (const v of variants) {
+                    if (v.count < maxCount) {
+                        minorityMap[`${nameKey}||${v.crc}`] = true;
+                    }
+                }
+            }
+
+            sameNameDiffCRC.push({ name: entry.displayName, total, variants });
+        }
+        sameNameDiffCRC.sort((a, b) => b.total - a.total || a.name.localeCompare(b.name));
+
+        const sameCRCDiffName = [];
+        for (const [crc, entry] of crcMap.entries()) {
+            if (entry.byName.size <= 1) continue;
+            const names = Array.from(entry.byName.values())
+                .map(v => ({ name: v.displayName, count: v.items.length, locations: v.items.map(x => ({ collection: x.collection, relative_path: x.relative_path, full_path: x.full_path })) }))
+                .sort((a, b) => b.count - a.count);
+            const total = names.reduce((s, v) => s + v.count, 0);
+            sameCRCDiffName.push({ crc, total, names });
+        }
+        sameCRCDiffName.sort((a, b) => b.total - a.total || a.crc.localeCompare(b.crc));
+
+        setSearchDiscord({ sameNameDiffCRC, sameCRCDiffName });
+        setSearchMinorityMap(minorityMap);
+    } catch (e) {
+        // no-op
+    }
+}
+
+// Reemplazar (sobrescribir) todos los ficheros de un CRC por otro, SOLO si tienen el mismo nombre exacto.
+const replaceSameNameCRC = async (group, fromCrc, toCrc) => {
+    if (!group || !fromCrc || !toCrc || fromCrc === toCrc) return;
+    try {
+        const fromVar = (group.variants || []).find(v => v.crc === fromCrc);
+        const toVar = (group.variants || []).find(v => v.crc === toCrc);
+        if (!fromVar || !toVar) return;
+
+        const sourcePath = toVar.locations?.[0]?.full_path;
+        const targetPaths = (fromVar.locations || []).map(x => x.full_path).filter(Boolean);
+
+        if (!sourcePath || targetPaths.length === 0) return;
+
+        const ok = window.confirm(`Vas a SOBREESCRIBIR ${targetPaths.length} archivo(s)\n\nNombre: ${group.name}\nDe CRC ${fromCrc}  →  ${toCrc}\n\n¿Continuar?`);
+        if (!ok) return;
+
+        setSearchReplaceBusy(true);
+
+        const resp = await fetch('/api/replace-crc-same-name', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ source_path: sourcePath, target_paths: targetPaths, backup: true })
+        });
+
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || !data.success) {
+            alert(data.error || 'Error reemplazando archivos');
+            return;
+        }
+
+        setSearchCrcMap(prev => {
+            const next = { ...(prev || {}) };
+            for (const p of targetPaths) {
+                next[p] = { crc: toCrc };
+            }
+            return next;
+        });
+
+        setTimeout(() => {
+            if (searchShowDiscord && searchShowCRC) computeSearchDiscordances();
+        }, 50);
+
+        const replacedCount = (data.replaced || []).length;
+        const errCount = data.errors ? Object.keys(data.errors).length : 0;
+        alert(`Hecho. Reemplazados: ${replacedCount}` + (errCount ? `\nErrores: ${errCount}` : ''));
+    } catch (e) {
+        alert('Error reemplazando: ' + (e?.message || e));
+    } finally {
+        setSearchReplaceBusy(false);
+    }
+};
+;
+
+// Borrado masivo (con backup en backend). Recibe lista de rutas absolutas.
+const deleteBatchFiles = async (paths, labelHint = '') => {
+    try {
+        const list = (paths || []).filter(Boolean);
+        if (list.length === 0) return;
+
+        const ok = window.confirm(`Vas a BORRAR ${list.length} archivo(s)` + (labelHint ? `\n\n${labelHint}` : '') + `\n\nSe hará backup en C:\\ZX\\Backups antes de borrar.\n\n¿Continuar?`);
+        if (!ok) return;
+
+        setSearchReplaceBusy(true);
+
+        const resp = await fetch('/api/delete-files-batch', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ paths: list, backup: true })
+        });
+
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || !data.success) {
+            alert(`Error: ${data.error || resp.statusText || 'No se pudo borrar'}`);
+            return;
+        }
+
+        const deletedCount = (data.deleted || []).length;
+        const errCount = data.errors ? Object.keys(data.errors).length : 0;
+        alert(`Hecho. Borrados: ${deletedCount}` + (errCount ? `\nErrores: ${errCount}` : ''));
+
+        // Refrescar búsqueda actual (manteniendo query)
+        if (searchQuery) {
+            performSearch(searchQuery);
+        }
+    } catch (e) {
+        alert('Error borrando archivos: ' + (e?.message || e));
+    } finally {
+        setSearchReplaceBusy(false);
+    }
+};
+
+
+
+useEffect(() => {
+    if (!showSearchModal) return;
+    if (!searchShowCRC || !searchShowDiscord) {
+        setSearchDiscord({ sameNameDiffCRC: [], sameCRCDiffName: [] });
+        setSearchMinorityMap({});
+        return;
+    }
+    computeSearchDiscordances();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+}, [showSearchModal, searchShowCRC, searchShowDiscord, searchResults, searchCrcMap]);
+
+            const getSearchCRCDisplay = (r) => {
+                const info = searchCrcMap?.[r.full_path] || {};
+                const crc = info.crc || null;
+                const txt = crc || (info.loading ? '...' : (info.error ? 'ERR' : '...'));
+                const nameKey = (r.name || '').trim().toLowerCase();
+                const isMinority = !!(crc && searchMinorityMap?.[`${nameKey}||${crc}`]);
+                return { txt, crc, isMinority };
+            };
+
+
             const navigateToSearchResult = (result) => {
                 // Navegar a la ubicación del archivo
-                const pathParts = result.relative_path.split('/').slice(0, -1); // Sin el nombre del archivo
+                // relative_path puede venir con '/' o con '\\' (Windows). Soportamos ambos.
+                const rel = (result.relative_path || '').toString();
+                const pathParts = rel.split(/[\\/]/).slice(0, -1); // Sin el nombre del archivo
                 if (result.collection === 'FE') {
                     setFePath(pathParts);
                     loadPanelContents('FE', pathParts, setFeItems, setFeLoading);
@@ -280,7 +1095,23 @@
                 }
             };
             
-            // Emular archivo desde búsqueda
+            
+            // Normaliza un "loc" (de discordancias) a un "result" (como los del listado principal)
+            const normalizeLocToResult = (loc) => {
+                const full = loc?.full_path || '';
+                const rel = loc?.relative_path || loc?.rel_path || '';
+                const baseFromFull = full ? full.split(/[\\/]/).pop() : '';
+                const baseFromRel  = rel ? rel.split(/[\\/]/).pop() : '';
+                return {
+                    ...loc,
+                    type: 'file',
+                    name: loc?.name || baseFromFull || baseFromRel || '',
+                    full_path: full,
+                    relative_path: rel,
+                };
+            };
+
+// Emular archivo desde búsqueda
             const emulateSearchResult = async (result) => {
                 try {
                     const r = await fetch(`${API_BASE}/emulator?path=${encodeURIComponent(result.full_path)}`);
@@ -300,7 +1131,7 @@
                 setUpdatePreview(null);
                 setUpdateStatus({ running: false, progress: '', done: false, error: null });
                 try {
-                    const r = await fetch(`${API_BASE}/update/preview`, {
+                    const r = await fetch(`${API_BASE}/update/preview?src=${stageSource}`, {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({ target_collection: updateTargetCollection })
@@ -308,6 +1139,7 @@
                     const d = await r.json();
                     if (d.success) {
                         setUpdatePreview(d.files || []);
+                        setUpdateSelectedFiles((d.files || []).filter(f => f.has_destinations).map(f => f.filename));
                     } else {
                         setUpdateStatus({ running: false, progress: '', done: false, error: d.error });
                     }
@@ -318,13 +1150,15 @@
             const generateUpdatePackage = async () => {
                 setUpdateStatus({ running: true, progress: 'Copiando a UPDATES_TOSEC...', done: false, error: null });
                 setUpdateResults([]);
+                const _selected_files = (updatePreview !== null ? [...updateSelectedFiles] : undefined);
                 setUpdatePreview(null);
                 try {
-                    const r = await fetch(`${API_BASE}/update/generate`, {
+                    const r = await fetch(`${API_BASE}/update/generate?src=${stageSource}`, {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({ 
-                            target_collection: updateTargetCollection
+                            target_collection: updateTargetCollection,
+                            selected_files: _selected_files
                         })
                     });
                     const d = await r.json();
@@ -340,12 +1174,23 @@
                     setUpdateStatus({ running: false, progress: '', done: false, error: e.message });
                 }
             };
-            // Funciones para TEMP (copia a FE/TS reales)
+            
+            // Selección de archivos (Transferir / Update)
+            const _toggleInArray = (arr, item) => arr.includes(item) ? arr.filter(x => x !== item) : [...arr, item];
+            const toggleTempSelectedFile = (fn) => setTempSelectedFiles(prev => _toggleInArray(prev, fn));
+            const toggleUpdateSelectedFile = (fn) => setUpdateSelectedFiles(prev => _toggleInArray(prev, fn));
+            const selectAllTempPreview = () => setTempSelectedFiles((tempPreview || []).map(f => f.filename));
+            const selectNoneTempPreview = () => setTempSelectedFiles([]);
+            const selectDestTempPreview = () => setTempSelectedFiles((tempPreview || []).filter(f => f.has_destinations).map(f => f.filename));
+            const selectAllUpdatePreview = () => setUpdateSelectedFiles((updatePreview || []).map(f => f.filename));
+            const selectNoneUpdatePreview = () => setUpdateSelectedFiles([]);
+            const selectDestUpdatePreview = () => setUpdateSelectedFiles((updatePreview || []).filter(f => f.has_destinations).map(f => f.filename));
+// Funciones para TEMP (copia a FE/TS reales)
             const previewTempCopy = async () => {
                 setTempPreview(null);
                 setTempStatus({ running: false, progress: '', done: false, error: null });
                 try {
-                    const r = await fetch(`${API_BASE}/temp/preview`, {
+                    const r = await fetch(`${API_BASE}/temp/preview?src=${stageSource}`, {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({ target_collection: tempTargetCollection })
@@ -353,6 +1198,7 @@
                     const d = await r.json();
                     if (d.success) {
                         setTempPreview(d.files || []);
+                        setTempSelectedFiles((d.files || []).filter(f => f.has_destinations).map(f => f.filename));
                     } else {
                         setTempStatus({ running: false, progress: '', done: false, error: d.error });
                     }
@@ -363,12 +1209,13 @@
             const executeTempCopy = async () => {
                 setTempStatus({ running: true, progress: 'Copiando a colección...', done: false, error: null });
                 setTempResults([]);
+                const _selected_files = (tempPreview !== null ? [...tempSelectedFiles] : undefined);
                 setTempPreview(null);
                 try {
-                    const r = await fetch(`${API_BASE}/temp/copy`, {
+                    const r = await fetch(`${API_BASE}/temp/copy?src=${stageSource}`, {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ target_collection: tempTargetCollection })
+                        body: JSON.stringify({ target_collection: tempTargetCollection, selected_files: _selected_files })
                     });
                     const d = await r.json();
                     if (d.success) {
@@ -704,7 +1551,150 @@
             const isOpenable = (name) => OPENABLE_EXT.includes(getFileExt(name));
             const formatSize = (bytes) => { if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB'; if (bytes < 1024 * 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(1) + ' MB'; return (bytes / (1024 * 1024 * 1024)).toFixed(2) + ' GB'; };
 
-            // Reglas
+            
+
+            const CONVERT_EXT = ['.z80', '.sna', '.tzx'];
+            const isConvertible = (name) => CONVERT_EXT.includes(getFileExt(name));
+
+            const toggleConvertSelect = (fullPath) => {
+                setConvertSelected(prev => prev.includes(fullPath) ? prev.filter(p => p !== fullPath) : [...prev, fullPath]);
+            };
+
+            const clearConvertSelection = () => {
+                setConvertSelected([]);
+                setConvertResults([]);
+                setConvertLogPath('');
+                setConvertLogText('');
+            };
+
+            const runConvert = async () => {
+                if (convertSelected.length === 0 || convertRunning) return;
+                setConvertRunning(true);
+                setConvertResults([]);
+                setConvertLogPath('');
+                setConvertLogText('');
+                try {
+                    const r = await fetch(`${API_BASE}/convert/run`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ inputs: convertSelected, overwrite: false, ignore_blocks: false })
+                    });
+                    const d = await r.json();
+                    if (!r.ok || d.error) {
+                        setError(d.error || 'Error en conversión');
+                    } else {
+                        setConvertResults(d.results || []);
+                        setConvertLogPath(d.log_path || '');
+                        setConvertLogText(d.log_text || '');
+                        // refrescar staging en CONV
+                        setStageSource('CONV');
+                        loadTempFiles();
+                    }
+                } catch (e) {
+                    setError(e.message);
+                } finally {
+                    setConvertRunning(false);
+                }
+            };
+
+            // Sustituir: buscar destinos (por nombre exacto) en FE/TS
+            const findSubTargets = async () => {
+                const name = (subTargetName || '').trim();
+                if (!name || name.length < 1) return;
+                setSubMatches([]);
+                setSubSelectedTargets([]);
+                setSubLogPath('');
+                setSubLogText('');
+                try {
+                    const r = await fetch(`${API_BASE}/substitute/find?name=${encodeURIComponent(name)}`);
+                    const d = await r.json().catch(() => ({}));
+                    if (!r.ok || !d.success) {
+                        alert(d.error || 'Error buscando destinos');
+                        return;
+                    }
+                    const list = d.results || [];
+                    setSubMatches(list);
+                    setSubSelectedTargets(list.map(x => x.full_path).filter(Boolean));
+                } catch (e) {
+                    alert('Error buscando destinos: ' + (e?.message || e));
+                }
+            };
+
+            const toggleSubTarget = (fullPath) => {
+                setSubSelectedTargets(prev => {
+                    const s = new Set(prev || []);
+                    if (s.has(fullPath)) s.delete(fullPath);
+                    else s.add(fullPath);
+                    return Array.from(s);
+                });
+            };
+
+            const selectAllSubTargets = () => {
+                setSubSelectedTargets((subMatches || []).map(x => x.full_path).filter(Boolean));
+            };
+
+            const deselectAllSubTargets = () => {
+                setSubSelectedTargets([]);
+            };
+
+            const runSubstitute = async () => {
+                const name = (subTargetName || '').trim();
+                if (!name) return;
+                if (!subSourcePath) {
+                    alert('Elige el archivo ORIGEN (preferiblemente en TEMP).');
+                    return;
+                }
+                if ((subSelectedTargets || []).length === 0) {
+                    alert('No hay destinos seleccionados. Usa "Buscar" primero.');
+                    return;
+                }
+                if (subRunning) return;
+
+                const ok = window.confirm(
+                    `Vas a SUSTITUIR ${subSelectedTargets.length} archivo(s)\n\n` +
+                    `Nombre destino: ${name}\n` +
+                    `Origen: ${subSourcePath}\n\n` +
+                    `Se hará backup en C:\\ZX\\TOSEC\\Backups antes de sobrescribir.\n\n¿Continuar?`
+                );
+                if (!ok) return;
+
+                setSubRunning(true);
+                setSubLogPath('');
+                setSubLogText('');
+                try {
+                    const r = await fetch(`${API_BASE}/substitute/run`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            target_name: name,
+                            source_path: subSourcePath,
+                            target_paths: subSelectedTargets,
+                            backup: true,
+                            overwrite_existing: true
+                        })
+                    });
+                    const d = await r.json().catch(() => ({}));
+                    // Mostrar log siempre que exista (también si falla)
+                    setSubLogPath(d.log_path || '');
+                    setSubLogText(d.log_text || '');
+
+                    const replaced = (d.replaced || []).length;
+                    const errCount = d.errors ? Object.keys(d.errors).length : 0;
+
+                    if (!r.ok || !d.success) {
+                        alert((d.error || 'Error sustituyendo') + `\n\nSustituidos: ${replaced}` + (errCount ? `\nErrores: ${errCount}` : ''));
+                        return;
+                    }
+
+                    alert(`Hecho. Sustituidos: ${replaced}` + (errCount ? `\nErrores: ${errCount}` : ''));
+                } catch (e) {
+                    alert('Error sustituyendo: ' + (e?.message || e));
+                } finally {
+                    setSubRunning(false);
+                }
+            };
+
+// Reglas
             const deleteRule = (i) => { if (confirm('¿Eliminar?')) setRules(rules.filter((_, idx) => idx !== i)); };
             const addRule = () => setRules([...rules, { files: [], categories: [] }]);
             const addFileToRule = (ri) => { const nr = [...rules]; nr[ri].files.push(''); setRules(nr); };
@@ -740,7 +1730,7 @@
 
 
             // TEMP
-            const deleteTempFile = async (fn) => { if (!confirm(`¿Eliminar ${fn}?`)) return; await fetch(`${API_BASE}/temp/delete`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ filename: fn }) }); loadTempFiles(); setTempPreview(null); };
+            const deleteTempFile = async (fn) => { if (!confirm(`¿Eliminar ${fn}?`)) return; await fetch(`${API_BASE}/temp/delete`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ filename: fn, src: stageSource }) }); loadTempFiles(); setTempPreview(null); };
             
             const renameTempFile = async (oldPath, oldName) => {
                 const newName = prompt(`Renombrar "${oldName}":\n\nNuevo nombre:`, oldName);
@@ -1090,14 +2080,19 @@
                 
                 if (mcDestPath.length > 0) {
                     fullPath = mcDestPath[mcDestPath.length - 1];
-                    pathDisplay = `${mcDestCollection}:/${mcDestPath.map(p => p.split(/[/\\]/).pop()).join('/')}`;
+                    pathDisplay = `${mcDestCollection} | ${fullPath}`;
                 } else {
                     const r = await fetch(`${API_BASE}/multicopy/browse`);
                     const d = await r.json();
                     const rootItem = d.items.find(i => i.name === `[${mcDestCollection}]`);
                     if (rootItem) {
                         fullPath = rootItem.full_path;
-                        pathDisplay = `${mcDestCollection}:/`;
+                        // Evitar añadir destinos virtuales (FE/TS muestran LOCAL+NAS como raíz virtual)
+                        if (typeof fullPath === 'string' && fullPath.startsWith('__VROOT_')) {
+                            setError('Selecciona primero una ruta real dentro (LOCAL o NAS) antes de añadir el destino');
+                            return;
+                        }
+                        pathDisplay = `${mcDestCollection} | ${fullPath}`;
                     }
                 }
                 
@@ -1303,7 +2298,7 @@
                             <div className="flex items-center gap-2"><div className="w-7 h-7 bg-gradient-to-br from-cyan-400 to-purple-500 rounded flex items-center justify-center"><Icon name="terminal" className="w-4 h-4" /></div><span className="font-bold text-sm">ZX TOSEC Organizer</span></div>
                             <div className="flex items-center gap-3">
                                 <div className="flex gap-2 text-xs">{feStructure && <span className="text-gray-400">FE: <span className="text-blue-400">{feStructure?.total_files?.toLocaleString()}</span></span>}{tsStructure && <span className="text-gray-400">TS: <span className="text-cyan-400">{tsStructure?.total_files?.toLocaleString()}</span></span>}</div>
-                                <div className="flex gap-1">{['explorer', 'temp', 'multicopy', 'update', 'compress', 'nas'].map(tab => (<button key={tab} onClick={() => { setActiveTab(tab); if (tab === 'temp' || tab === 'update') loadTempFiles(); if (tab === 'nas') loadBackupFiles(); }} className={`px-2 py-1 rounded text-xs ${activeTab === tab ? 'bg-purple-600' : 'bg-gray-800 hover:bg-gray-700'}`}>{tab === 'explorer' ? 'Explorador' : tab === 'temp' ? 'TEMP' : tab === 'multicopy' ? 'Multicopia' : tab === 'update' ? 'Update' : tab === 'compress' ? 'Comprimir' : 'Backup NAS'}</button>))}</div>
+                                <div className="flex gap-1">{['explorer', 'temp', 'special', 'multicopy', 'update', 'convert', 'substitute', 'compress', 'nas'].map(tab => (<button key={tab} onClick={() => { setActiveTab(tab); if (tab === 'temp' || tab === 'update' || tab === 'convert' || tab === 'substitute') loadTempFiles(); if (tab === 'nas') loadBackupFiles(); }} className={`px-2 py-1 rounded text-xs ${activeTab === tab ? 'bg-purple-600' : 'bg-gray-800 hover:bg-gray-700'}`}>{tab === 'explorer' ? 'Explorador' : tab === 'temp' ? 'Transferir' : tab === 'special' ? 'Copia rápida' : tab === 'multicopy' ? 'Multicopia' : tab === 'update' ? 'Update' : tab === 'convert' ? 'Convertir' : tab === 'substitute' ? 'Sustituir' : tab === 'compress' ? 'Comprimir' : 'Backup NAS externo'}</button>))}</div>
                                 <button onClick={() => setShowSearchModal(true)} className="px-3 py-1 bg-yellow-600 hover:bg-yellow-500 rounded text-xs flex items-center gap-1"><Icon name="search" className="w-3 h-3" />Buscar</button>
                             </div>
                         </div>
@@ -1378,14 +2373,19 @@
                         )}
 
                         {activeTab === 'temp' && (<div className="h-full flex flex-col overflow-hidden bg-black/30 border border-purple-500/30 rounded p-3">
-                            <h2 className="font-bold flex items-center gap-2 mb-4"><Icon name="zap" className="w-5 h-5 text-yellow-400" />Copiar TEMP a Colección</h2>
-                            <p className="text-sm text-gray-400 mb-4">Copia los archivos de TEMP directamente a <code className="bg-gray-800 px-1 rounded">FE</code> o <code className="bg-gray-800 px-1 rounded">TS</code></p>
+                            <h2 className="font-bold flex items-center gap-2 mb-4"><Icon name="zap" className="w-5 h-5 text-yellow-400" />Copiar staging a Colección</h2>
+                            <p className="text-sm text-gray-400 mb-4">Copia los archivos de la carpeta staging (TEMP o CONV) directamente a <code className="bg-gray-800 px-1 rounded">FE</code> o <code className="bg-gray-800 px-1 rounded">TS</code></p>
                             <div className="flex-1 flex flex-col min-h-0 space-y-4">
                                 <div className="flex items-center gap-2">
-                                    <button onClick={() => { setTempTargetCollection('FE'); setTempPreview(null); }} className={`px-4 py-2 rounded font-bold ${tempTargetCollection === 'FE' ? 'bg-blue-600' : 'bg-gray-700'}`}>FE</button>
-                                    <button onClick={() => { setTempTargetCollection('TS'); setTempPreview(null); }} className={`px-4 py-2 rounded font-bold ${tempTargetCollection === 'TS' ? 'bg-cyan-600' : 'bg-gray-700'}`}>TS</button>
+                                    <div className="flex items-center gap-1 mr-2">
+                                        <span className="text-xs text-gray-400">Origen:</span>
+                                        <button onClick={() => { setStageSource('TEMP'); setTempPreview(null); setTempSelectedFiles([]); }} className={`px-2 py-1 rounded text-xs ${stageSource === 'TEMP' ? 'bg-purple-600' : 'bg-gray-700'}`}>TEMP</button>
+                                        <button onClick={() => { setStageSource('CONV'); setTempPreview(null); setTempSelectedFiles([]); }} className={`px-2 py-1 rounded text-xs ${stageSource === 'CONV' ? 'bg-purple-600' : 'bg-gray-700'}`}>CONV</button>
+                                    </div>
+                                    <button onClick={() => { setTempTargetCollection('FE'); setTempPreview(null); setTempSelectedFiles([]); }} className={`px-4 py-2 rounded font-bold ${tempTargetCollection === 'FE' ? 'bg-blue-600' : 'bg-gray-700'}`}>FE</button>
+                                    <button onClick={() => { setTempTargetCollection('TS'); setTempPreview(null); setTempSelectedFiles([]); }} className={`px-4 py-2 rounded font-bold ${tempTargetCollection === 'TS' ? 'bg-cyan-600' : 'bg-gray-700'}`}>TS</button>
                                     <button onClick={previewTempCopy} disabled={tempStatus.running || tempFiles.length === 0} className={`px-4 py-2 rounded font-bold flex items-center gap-2 ${tempFiles.length === 0 ? 'bg-gray-600 cursor-not-allowed' : 'bg-yellow-600 hover:bg-yellow-500'}`}>🔍 Ver destinos</button>
-                                    <button onClick={executeTempCopy} disabled={tempStatus.running || tempFiles.length === 0} className={`px-4 py-2 rounded font-bold flex items-center gap-2 ${tempStatus.running || tempFiles.length === 0 ? 'bg-gray-600 cursor-not-allowed' : 'bg-green-600 hover:bg-green-500'}`}>{tempStatus.running ? <><Icon name="loader" className="w-4 h-4 animate-spin" />Copiando...</> : <>📦 Copiar a {tempTargetCollection}</>}</button>
+                                    <button onClick={executeTempCopy} disabled={tempStatus.running || tempFiles.length === 0} className={`px-4 py-2 rounded font-bold flex items-center gap-2 ${tempStatus.running || tempFiles.length === 0 ? 'bg-gray-600 cursor-not-allowed' : 'bg-green-600 hover:bg-green-500'}`}>{tempStatus.running ? <><Icon name="loader" className="w-4 h-4 animate-spin" />Copiando...</> : <>📦 Copiar {tempPreview !== null ? `(${tempSelectedFiles.length}) ` : ''}a {tempTargetCollection}</>}</button>
                                 </div>
                                 
                                 {tempStatus.error && <div className="p-2 bg-red-900/30 border border-red-500 rounded text-sm text-red-400">{tempStatus.error}</div>}
@@ -1393,13 +2393,24 @@
                                 {/* Vista previa de destinos */}
                                 {tempPreview && tempPreview.length > 0 && !tempStatus.done && (
                                     <div className="flex-1 min-h-0 flex flex-col mt-4 p-3 bg-yellow-900/20 border border-yellow-500/30 rounded">
-                                        <h3 className="font-bold text-sm mb-2 text-yellow-400">🔍 Vista previa de destinos para {tempTargetCollection}</h3>
+                                        <div className="flex items-center justify-between mb-2">
+                                        <h3 className="font-bold text-sm text-yellow-400">🔍 Vista previa de destinos para {tempTargetCollection}</h3>
+                                        <div className="flex items-center gap-2 text-xs">
+                                            <span className="text-gray-300">Seleccionados: {tempSelectedFiles.length}/{tempPreview.length}</span>
+                                            <button onClick={selectDestTempPreview} className="px-2 py-1 bg-gray-700 hover:bg-gray-600 rounded">Con destino</button>
+                                            <button onClick={selectAllTempPreview} className="px-2 py-1 bg-gray-700 hover:bg-gray-600 rounded">Todos</button>
+                                            <button onClick={selectNoneTempPreview} className="px-2 py-1 bg-gray-700 hover:bg-gray-600 rounded">Ninguno</button>
+                                        </div>
+                                    </div>
                                         <div className="flex-1 overflow-y-auto space-y-2">{tempPreview.map((f, i) => (
                                             <div key={i} className={`p-2 rounded text-xs ${f.has_destinations ? 'bg-gray-800/50 border border-gray-700' : 'bg-red-900/20 border border-red-700/30'}`}>
-                                                <p className="font-medium text-white">{f.filename}</p>
+                                                <div className="flex items-center gap-2">
+                                                <input type="checkbox" checked={tempSelectedFiles.includes(f.filename)} onChange={() => toggleTempSelectedFile(f.filename)} className="mt-0.5" />
+                                                <p className="font-medium text-white flex-1 truncate">{f.filename}</p>
+                                            </div>
                                                 {f.tosec_info && <p className="text-gray-500 text-xs">Título: {f.tosec_info.title} | Año: {f.tosec_info.year || '?'}</p>}
-                                                {f.dest_paths && f.dest_paths.length > 0 ? (
-                                                    <div className="mt-1 text-green-400">{f.dest_paths.map((p, j) => <p key={j} className="truncate">→ {p}</p>)}</div>
+                                                {((f.destinations_full || f.dest_paths) || []).length > 0 ? (
+                                                    <div className="mt-1 text-green-400">{(f.destinations_full || f.dest_paths).map((p, j) => <p key={j} className="truncate">→ {p}</p>)}</div>
                                                 ) : (
                                                     <p className="text-red-400 mt-1">{f.error || 'Sin destinos disponibles'}</p>
                                                 )}
@@ -1415,7 +2426,7 @@
                                         <div className="flex-1 overflow-y-auto space-y-1">{tempResults.map((r, i) => (
                                             <div key={i} className={`p-2 rounded text-xs ${r.success ? 'bg-green-900/20 border border-green-700/30' : 'bg-red-900/20 border border-red-700/30'}`}>
                                                 <p className="font-medium truncate">{r.filename}</p>
-                                                {r.dest_paths && r.dest_paths.length > 0 && r.dest_paths.map((p, j) => <p key={j} className="text-gray-400 truncate">→ {p}</p>)}
+                                                {((r.copy_report || r.dest_paths) || []).length > 0 && (r.copy_report || r.dest_paths).map((p, j) => <p key={j} className="text-gray-400 truncate">→ {p}</p>)}
                                                 {r.error && <p className="text-red-400">{r.error}</p>}
                                             </div>
                                         ))}</div>
@@ -1425,12 +2436,12 @@
                                 {/* Archivos en TEMP */}
                                 <div className="flex-1 min-h-0 flex flex-col p-3 bg-gray-800/50 rounded border border-gray-700">
                                     <div className="flex justify-between items-center mb-2 shrink-0">
-                                        <h4 className="font-bold text-sm text-yellow-400">📁 Archivos en TEMP ({tempFiles.length})</h4>
+                                        <h4 className="font-bold text-sm text-yellow-400">📁 Archivos en {stageSource} ({tempFiles.length})</h4>
                                         <div className="flex gap-1">
                                             <button onClick={loadTempFiles} className="px-2 py-1 bg-purple-600 rounded text-xs" title="Refrescar"><Icon name="refresh" className="w-3 h-3" /></button>
                                         </div>
                                     </div>
-                                    {tempFiles.length === 0 ? <p className="text-gray-500 text-sm text-center py-8">No hay archivos en TEMP</p> :
+                                    {tempFiles.length === 0 ? <p className="text-gray-500 text-sm text-center py-8">No hay archivos en {stageSource}</p> :
                                     <div className="flex-1 overflow-y-auto space-y-1">{tempFiles.map((f, i) => (
                                         <div key={i} className="flex items-center gap-2 py-1 px-2 hover:bg-gray-700/50 rounded group bg-gray-900/30">
                                             <Icon name="file" className={`w-4 h-4 ${isEmulable(f.name) ? 'text-green-400' : 'text-cyan-400'}`} />
@@ -1449,13 +2460,18 @@
 
                         {activeTab === 'update' && (<div className="h-full flex flex-col overflow-hidden bg-black/30 border border-purple-500/30 rounded p-3">
                             <h2 className="font-bold flex items-center gap-2 mb-4"><Icon name="upload" className="w-5 h-5 text-green-400" />Copiar a UPDATES_TOSEC</h2>
-                            <p className="text-sm text-gray-400 mb-4">Copia los archivos de TEMP a la estructura vacía en <code className="bg-gray-800 px-1 rounded">C:\ZX\UPDATES_TOSEC</code></p>
+                            <p className="text-sm text-gray-400 mb-4">Copia los archivos de la carpeta staging (TEMP o CONV) a la estructura vacía en <code className="bg-gray-800 px-1 rounded">C:\ZX\TOSEC\UPDATES_TOSEC</code></p>
                             <div className="flex-1 flex flex-col min-h-0 space-y-4">
                                 <div className="flex items-center gap-2">
-                                    <button onClick={() => { setUpdateTargetCollection('FE'); setUpdatePreview(null); }} className={`px-4 py-2 rounded font-bold ${updateTargetCollection === 'FE' ? 'bg-blue-600' : 'bg-gray-700'}`}>FE</button>
-                                    <button onClick={() => { setUpdateTargetCollection('TS'); setUpdatePreview(null); }} className={`px-4 py-2 rounded font-bold ${updateTargetCollection === 'TS' ? 'bg-cyan-600' : 'bg-gray-700'}`}>TS</button>
+                                    <div className="flex items-center gap-1 mr-2">
+                                        <span className="text-xs text-gray-400">Origen:</span>
+                                        <button onClick={() => { setStageSource('TEMP'); setUpdatePreview(null); setUpdateSelectedFiles([]); }} className={`px-2 py-1 rounded text-xs ${stageSource === 'TEMP' ? 'bg-purple-600' : 'bg-gray-700'}`}>TEMP</button>
+                                        <button onClick={() => { setStageSource('CONV'); setUpdatePreview(null); setUpdateSelectedFiles([]); }} className={`px-2 py-1 rounded text-xs ${stageSource === 'CONV' ? 'bg-purple-600' : 'bg-gray-700'}`}>CONV</button>
+                                    </div>
+                                    <button onClick={() => { setUpdateTargetCollection('FE'); setUpdatePreview(null); setUpdateSelectedFiles([]); }} className={`px-4 py-2 rounded font-bold ${updateTargetCollection === 'FE' ? 'bg-blue-600' : 'bg-gray-700'}`}>FE</button>
+                                    <button onClick={() => { setUpdateTargetCollection('TS'); setUpdatePreview(null); setUpdateSelectedFiles([]); }} className={`px-4 py-2 rounded font-bold ${updateTargetCollection === 'TS' ? 'bg-cyan-600' : 'bg-gray-700'}`}>TS</button>
                                     <button onClick={previewUpdatePackage} disabled={updateStatus.running || tempFiles.length === 0} className={`px-4 py-2 rounded font-bold flex items-center gap-2 ${tempFiles.length === 0 ? 'bg-gray-600 cursor-not-allowed' : 'bg-yellow-600 hover:bg-yellow-500'}`}>🔍 Ver destinos</button>
-                                    <button onClick={generateUpdatePackage} disabled={updateStatus.running || tempFiles.length === 0} className={`px-4 py-2 rounded font-bold flex items-center gap-2 ${updateStatus.running || tempFiles.length === 0 ? 'bg-gray-600 cursor-not-allowed' : 'bg-green-600 hover:bg-green-500'}`}>{updateStatus.running ? <><Icon name="loader" className="w-4 h-4 animate-spin" />Copiando...</> : <>📦 Copiar a {updateTargetCollection}</>}</button>
+                                    <button onClick={generateUpdatePackage} disabled={updateStatus.running || tempFiles.length === 0} className={`px-4 py-2 rounded font-bold flex items-center gap-2 ${updateStatus.running || tempFiles.length === 0 ? 'bg-gray-600 cursor-not-allowed' : 'bg-green-600 hover:bg-green-500'}`}>{updateStatus.running ? <><Icon name="loader" className="w-4 h-4 animate-spin" />Copiando...</> : <>📦 Copiar {updatePreview !== null ? `(${updateSelectedFiles.length}) ` : ''}a {updateTargetCollection}</>}</button>
                                     <button onClick={loadTempFiles} className="px-3 py-2 bg-gray-700 hover:bg-gray-600 rounded" title="Refrescar"><Icon name="refresh" className="w-4 h-4" /></button>
                                 </div>
                                 
@@ -1464,13 +2480,24 @@
                                 {/* Vista previa de destinos */}
                                 {updatePreview && updatePreview.length > 0 && !updateStatus.done && (
                                     <div className="flex-1 min-h-0 flex flex-col mt-4 p-3 bg-yellow-900/20 border border-yellow-500/30 rounded">
-                                        <h3 className="font-bold text-sm mb-2 text-yellow-400">🔍 Vista previa de destinos para {updateTargetCollection}</h3>
+                                        <div className="flex items-center justify-between mb-2">
+                                        <h3 className="font-bold text-sm text-yellow-400">🔍 Vista previa de destinos para {updateTargetCollection}</h3>
+                                        <div className="flex items-center gap-2 text-xs">
+                                            <span className="text-gray-300">Seleccionados: {updateSelectedFiles.length}/{updatePreview.length}</span>
+                                            <button onClick={selectDestUpdatePreview} className="px-2 py-1 bg-gray-700 hover:bg-gray-600 rounded">Con destino</button>
+                                            <button onClick={selectAllUpdatePreview} className="px-2 py-1 bg-gray-700 hover:bg-gray-600 rounded">Todos</button>
+                                            <button onClick={selectNoneUpdatePreview} className="px-2 py-1 bg-gray-700 hover:bg-gray-600 rounded">Ninguno</button>
+                                        </div>
+                                    </div>
                                         <div className="flex-1 overflow-y-auto space-y-2">{updatePreview.map((f, i) => (
                                             <div key={i} className={`p-2 rounded text-xs ${f.has_destinations ? 'bg-gray-800/50 border border-gray-700' : 'bg-red-900/20 border border-red-700/30'}`}>
-                                                <p className="font-medium text-white">{f.filename}</p>
+                                                <div className="flex items-center gap-2">
+                                                <input type="checkbox" checked={updateSelectedFiles.includes(f.filename)} onChange={() => toggleUpdateSelectedFile(f.filename)} className="mt-0.5" />
+                                                <p className="font-medium text-white flex-1 truncate">{f.filename}</p>
+                                            </div>
                                                 {f.tosec_info && <p className="text-gray-500 text-xs">Título: {f.tosec_info.title} | Año: {f.tosec_info.year || '?'}</p>}
-                                                {f.dest_paths && f.dest_paths.length > 0 ? (
-                                                    <div className="mt-1 text-green-400">{f.dest_paths.map((p, j) => <p key={j} className="truncate">→ {p}</p>)}</div>
+                                                {((f.destinations_full || f.dest_paths) || []).length > 0 ? (
+                                                    <div className="mt-1 text-green-400">{(f.destinations_full || f.dest_paths).map((p, j) => <p key={j} className="truncate">→ {p}</p>)}</div>
                                                 ) : (
                                                     <p className="text-red-400 mt-1">{f.error || 'Sin destinos disponibles'}</p>
                                                 )}
@@ -1486,7 +2513,7 @@
                                         <div className="flex-1 overflow-y-auto space-y-1">{updateResults.map((r, i) => (
                                             <div key={i} className={`p-2 rounded text-xs ${r.success ? 'bg-green-900/20 border border-green-700/30' : 'bg-red-900/20 border border-red-700/30'}`}>
                                                 <p className="font-medium truncate">{r.filename}</p>
-                                                {r.dest_paths && r.dest_paths.length > 0 && r.dest_paths.map((p, j) => <p key={j} className="text-gray-400 truncate">→ {p}</p>)}
+                                                {((r.copy_report || r.dest_paths) || []).length > 0 && (r.copy_report || r.dest_paths).map((p, j) => <p key={j} className="text-gray-400 truncate">→ {p}</p>)}
                                                 {r.error && <p className="text-red-400">{r.error}</p>}
                                             </div>
                                         ))}</div>
@@ -1495,14 +2522,214 @@
                                 
                                 {/* Archivos en TEMP */}
                                 <div className="mt-4 p-3 bg-gray-800/50 rounded border border-gray-700">
-                                    <h4 className="font-bold text-xs text-purple-400 mb-2">📁 Archivos en TEMP ({tempFiles.length})</h4>
-                                    {tempFiles.length === 0 ? <p className="text-gray-500 text-xs">No hay archivos en TEMP</p> :
+                                    <h4 className="font-bold text-xs text-purple-400 mb-2">📁 Archivos en {stageSource} ({tempFiles.length})</h4>
+                                    {tempFiles.length === 0 ? <p className="text-gray-500 text-xs">No hay archivos en {stageSource}</p> :
                                     <div className="max-h-64 overflow-y-auto text-xs space-y-0.5">{tempFiles.map((f, i) => (<div key={i} className="truncate text-gray-300 py-0.5 px-1 hover:bg-gray-700/50 rounded">{f.name}</div>))}</div>}
                                 </div>
                             </div>
                         </div>)}
                         
-                        {activeTab === 'compress' && (<div className="h-full overflow-auto bg-black/30 border border-purple-500/30 rounded p-3"><h2 className="font-bold flex items-center gap-2 mb-4"><Icon name="archive" className="w-5 h-5 text-orange-400" />Comprimir TOSEC</h2><div className="space-y-4 max-w-xl"><div><label className="block text-sm mb-1">Colección</label><div className="flex gap-2"><button onClick={() => setCompressCollection('FE')} className={`px-4 py-2 rounded ${compressCollection === 'FE' ? 'bg-blue-600' : 'bg-gray-700'}`}>FE</button><button onClick={() => setCompressCollection('TS')} className={`px-4 py-2 rounded ${compressCollection === 'TS' ? 'bg-cyan-600' : 'bg-gray-700'}`}>TS</button></div></div><div><label className="block text-sm mb-1">Destino</label><input type="text" value={compressDestPath} onChange={(e) => setCompressDestPath(e.target.value)} className="w-full px-3 py-2 bg-gray-800 border border-gray-700 rounded" /></div><div><label className="block text-sm mb-1">Tamaño volumen</label><div className="flex gap-2"><button onClick={() => setCompressVolumeSize(1950)} className={`px-4 py-2 rounded ${compressVolumeSize === 1950 ? 'bg-purple-600' : 'bg-gray-700'}`}>~2 GB</button><button onClick={() => setCompressVolumeSize(3900)} className={`px-4 py-2 rounded ${compressVolumeSize === 3900 ? 'bg-purple-600' : 'bg-gray-700'}`}>~4 GB</button></div></div><div><label className="block text-sm mb-1">Formato</label><div className="flex gap-2">{['zip', '7z'].map(f => (<button key={f} onClick={() => setCompressFormat(f)} className={`px-3 py-1 rounded ${compressFormat === f ? 'bg-purple-600' : 'bg-gray-700'}`}>{f.toUpperCase()}</button>))}</div></div>
+                        
+
+                        {activeTab === 'convert' && (
+                            <div className="h-full flex flex-col overflow-hidden bg-black/30 border border-purple-500/30 rounded p-3">
+                                <h2 className="font-bold flex items-center gap-2 mb-4"><Icon name="zap" className="w-5 h-5 text-yellow-400" />Convertir a TAP</h2>
+                                <p className="text-sm text-gray-400 mb-3">
+                                    Convierte <code className="bg-gray-800 px-1 rounded">.z80/.sna</code> con <code className="bg-gray-800 px-1 rounded">z80to.exe</code> y <code className="bg-gray-800 px-1 rounded">.tzx</code> con <code className="bg-gray-800 px-1 rounded">tzxtap</code>. Salida en <code className="bg-gray-800 px-1 rounded">CONV</code> manteniendo el nombre.
+                                </p>
+
+                                <div className="flex items-center gap-2 mb-3 shrink-0">
+                                    {['FE', 'TS', 'TEMP'].map(c => (
+                                        <button key={c} onClick={() => { 
+                                            setConvertCollection(c); 
+                                            setConvertPath([]);
+                                            setConvertSelected([]);
+                                            setConvertResults([]);
+                                            setConvertLogPath('');
+                                            setConvertLogText('');
+                                        }} className={`px-3 py-1.5 rounded text-sm font-bold ${convertCollection === c ? 'bg-purple-600' : 'bg-gray-700'}`}>{c}</button>
+                                    ))}
+                                    <button onClick={() => loadPanelContents(convertCollection, convertPath, setConvertItems, setConvertLoading)} className="px-3 py-1.5 bg-gray-700 hover:bg-gray-600 rounded" title="Refrescar"><Icon name="refresh" className="w-4 h-4" /></button>
+                                    <div className="flex-1" />
+                                    <input type="text" value={convertFilter} onChange={(e) => setConvertFilter(e.target.value)} placeholder="Filtrar..." className="w-56 px-2 py-1.5 bg-gray-800 border border-gray-700 rounded text-xs" />
+                                </div>
+
+                                <div className="px-2 py-1 bg-gray-800/50 text-xs mb-2 shrink-0">
+                                    <button onClick={() => setConvertPath([])} className="text-yellow-400">{convertCollection}:/</button>
+                                    {convertPath.map((s, i) => (
+                                        <button key={i} onClick={() => { const np = convertPath.slice(0, i + 1); setConvertPath(np); }} className="text-yellow-400">{s}/</button>
+                                    ))}
+                                </div>
+
+                                <div className="flex-1 min-h-0 overflow-y-auto rounded border border-gray-700 bg-gray-900/30 p-2">
+                                    {convertLoading ? <div className="text-gray-400 text-sm p-2">Cargando...</div> :
+                                        (convertItems || [])
+                                            .filter(it => it.type === 'folder' || isConvertible(it.name))
+                                            .filter(it => !convertFilter || it.name.toLowerCase().includes(convertFilter.toLowerCase()))
+                                            .map((it, idx) => (
+                                                <div key={idx} className="flex items-center gap-2 py-1 px-2 hover:bg-gray-700/40 rounded">
+                                                    <Icon name={it.type === 'folder' ? 'folder' : 'file'} className={`w-4 h-4 ${it.type === 'folder' ? 'text-cyan-400' : 'text-yellow-400'}`} />
+                                                    {it.type === 'folder' ? (
+                                                        <button onClick={() => setConvertPath([...convertPath, it.name])} className="text-left flex-1 truncate">{it.name}</button>
+                                                    ) : (
+                                                        <>
+                                                            <input type="checkbox" checked={convertSelected.includes(it.full_path)} onChange={() => toggleConvertSelect(it.full_path)} />
+                                                            <span className="flex-1 truncate text-sm">{it.name}</span>
+                                                            <span className="text-xs text-gray-500">{formatSize(it.size || 0)}</span>
+                                                        </>
+                                                    )}
+                                                </div>
+                                            ))
+                                    }
+                                </div>
+
+                                <div className="mt-3 flex items-center gap-2 shrink-0">
+                                    <button onClick={runConvert} disabled={convertRunning || convertSelected.length === 0} className={`px-4 py-2 rounded font-bold flex items-center gap-2 ${convertRunning || convertSelected.length === 0 ? 'bg-gray-600 cursor-not-allowed' : 'bg-yellow-600 hover:bg-yellow-500'}`}>
+                                        {convertRunning ? <><Icon name="loader" className="w-4 h-4" />Convirtiendo...</> : <>⚡ Convertir ({convertSelected.length})</>}
+                                    </button>
+                                    <button onClick={clearConvertSelection} className="px-3 py-2 bg-gray-700 hover:bg-gray-600 rounded text-sm">Limpiar</button>
+                                    {convertLogPath && <div className="text-xs text-gray-400 truncate">Log: {convertLogPath}</div>}
+                                </div>
+
+                                {convertResults && convertResults.length > 0 && (
+                                    <div className="mt-3 flex-1 min-h-0 overflow-y-auto bg-gray-800/30 border border-gray-700 rounded p-2">
+                                        <h3 className="font-bold text-sm mb-2 text-green-400">Resultados</h3>
+                                        <div className="space-y-1">
+                                            {convertResults.map((r, i) => (
+                                                <div key={i} className={`p-2 rounded text-xs ${r.success ? 'bg-green-900/20 border border-green-700/30' : 'bg-red-900/20 border border-red-700/30'}`}>
+                                                    <div className="font-medium truncate">{r.input_name}</div>
+                                                    {r.output_name && <div className="text-gray-400 truncate">→ {r.output_name}</div>}
+                                                    {r.error && <div className="text-red-400">{r.error}</div>}
+                                                </div>
+                                            ))}
+                                        </div>
+                                        {convertLogText && (
+                                            <div className="mt-2">
+                                                <h4 className="font-bold text-xs text-purple-400 mb-1">Log</h4>
+                                                <textarea readOnly value={convertLogText} className="w-full h-40 px-2 py-2 bg-gray-900 border border-gray-700 rounded text-xs font-mono"></textarea>
+                                            </div>
+                                        )}
+                                    </div>
+                                )}
+                            </div>
+                        )}
+
+
+                        {activeTab === 'substitute' && (
+                            <div className="h-full flex flex-col overflow-hidden bg-black/30 border border-purple-500/30 rounded p-3">
+                                <h2 className="font-bold flex items-center gap-2 mb-4 shrink-0">
+                                    <Icon name="refresh" className="w-5 h-5 text-yellow-400" />
+                                    Sustituir (por nombre exacto)
+                                </h2>
+
+                                <div className="flex-1 grid grid-cols-2 gap-4 min-h-0">
+                                    {/* Destinos FE/TS */}
+                                    <div className="flex flex-col bg-gray-800/50 border border-gray-700 rounded p-3 min-h-0">
+                                        <div className="flex items-center gap-2 mb-2 shrink-0">
+                                            <input
+                                                value={subTargetName}
+                                                onChange={(e) => setSubTargetName(e.target.value)}
+                                                placeholder="Nombre exacto, ej: Juego (1990)(...).tap"
+                                                className="flex-1 px-2 py-1 bg-gray-900 border border-gray-700 rounded text-sm"
+                                            />
+                                            <button onClick={findSubTargets} className="px-3 py-1 bg-blue-600 hover:bg-blue-500 rounded text-sm">Buscar</button>
+                                        </div>
+
+                                        <div className="flex justify-between items-center mb-2 shrink-0">
+                                            <div className="text-xs text-gray-400">
+                                                {subMatches.length ? `${subMatches.length} encontrado(s)` : 'Sin resultados'}
+                                            </div>
+                                            <div className="flex gap-1">
+                                                <button onClick={selectAllSubTargets} className="px-2 py-1 bg-purple-600 rounded text-xs">Todos</button>
+                                                <button onClick={deselectAllSubTargets} className="px-2 py-1 bg-gray-600 rounded text-xs">Ninguno</button>
+                                            </div>
+                                        </div>
+
+                                        <div className="flex-1 overflow-y-auto space-y-1">
+                                            {subMatches.length === 0 ? (
+                                                <p className="text-gray-500 text-sm text-center py-4">Introduce el nombre exacto y pulsa Buscar.</p>
+                                            ) : (
+                                                subMatches.map((f, i) => (
+                                                    <label key={i} className="flex items-center gap-2 p-2 bg-gray-900/50 rounded cursor-pointer hover:bg-gray-700/50">
+                                                        <input
+                                                            type="checkbox"
+                                                            checked={subSelectedTargets.includes(f.full_path)}
+                                                            onChange={() => toggleSubTarget(f.full_path)}
+                                                        />
+                                                        <Icon name="file" className="w-4 h-4 text-cyan-400" />
+                                                        <span className="text-xs px-2 py-0.5 rounded bg-gray-700/50">{f.collection}</span>
+                                                        <span className="flex-1 truncate text-sm">{f.relative_path}</span>
+                                                    </label>
+                                                ))
+                                            )}
+                                        </div>
+
+                                        {subSelectedTargets.length > 0 && (
+                                            <p className="mt-2 text-sm text-yellow-400 shrink-0">
+                                                {subSelectedTargets.length} destino(s) seleccionados
+                                            </p>
+                                        )}
+                                    </div>
+
+                                    {/* Origen (TEMP recomendado) + ejecución */}
+                                    <div className="flex flex-col bg-gray-800/50 border border-gray-700 rounded p-3 min-h-0">
+                                        <div className="flex items-center gap-2 mb-2 shrink-0">
+                                            <input
+                                                value={subTempFilter}
+                                                onChange={(e) => setSubTempFilter(e.target.value)}
+                                                placeholder={`Filtrar origen en ${stageSource}...`}
+                                                className="flex-1 px-2 py-1 bg-gray-900 border border-gray-700 rounded text-sm"
+                                            />
+                                            <button
+                                                onClick={runSubstitute}
+                                                disabled={subRunning}
+                                                className={`px-3 py-1 rounded text-sm ${subRunning ? 'bg-gray-600' : 'bg-green-600 hover:bg-green-500'}`}
+                                            >
+                                                {subRunning ? 'Sustituyendo...' : 'Sustituir'}
+                                            </button>
+                                        </div>
+
+                                        <div className="flex-1 overflow-y-auto space-y-1">
+                                            {(tempFiles || [])
+                                                .filter(f => (subTempFilter || '').trim().length === 0 || (f.name || '').toLowerCase().includes(subTempFilter.toLowerCase()))
+                                                .map((f, i) => (
+                                                    <label key={i} className="flex items-center gap-2 p-2 bg-gray-900/50 rounded cursor-pointer hover:bg-gray-700/50">
+                                                        <input
+                                                            type="radio"
+                                                            name="sub_source"
+                                                            checked={subSourcePath === f.full_path}
+                                                            onChange={() => setSubSourcePath(f.full_path)}
+                                                        />
+                                                        <Icon name="inbox" className="w-4 h-4 text-green-400" />
+                                                        <span className="flex-1 truncate text-sm">{f.name}</span>
+                                                        <span className="text-xs text-gray-400">{formatSize(f.size)}</span>
+                                                    </label>
+                                                ))}
+                                            {(tempFiles || []).length === 0 && (
+                                                <p className="text-gray-500 text-sm text-center py-4">TEMP vacío o no cargado.</p>
+                                            )}
+                                        </div>
+
+                                        {subSourcePath && (
+                                            <div className="mt-2 text-xs text-gray-300 shrink-0">
+                                                <span className="text-gray-400">Origen seleccionado:</span> <span className="break-all">{subSourcePath}</span>
+                                            </div>
+                                        )}
+
+                                        {subLogPath && (
+                                            <div className="mt-3 text-xs text-gray-300 shrink-0">
+                                                <span className="text-gray-400">Log:</span> <span className="break-all">{subLogPath}</span>
+                                            </div>
+                                        )}
+
+                                        {subLogText && (
+                                            <textarea readOnly value={subLogText} className="w-full h-40 mt-2 px-2 py-2 bg-gray-900 border border-gray-700 rounded text-xs font-mono"></textarea>
+                                        )}
+                                    </div>
+                                </div>
+                            </div>
+                        )}
+{activeTab === 'compress' && (<div className="h-full overflow-auto bg-black/30 border border-purple-500/30 rounded p-3"><h2 className="font-bold flex items-center gap-2 mb-4"><Icon name="archive" className="w-5 h-5 text-orange-400" />Comprimir TOSEC</h2><div className="space-y-4 max-w-xl"><div><label className="block text-sm mb-1">Colección</label><div className="flex gap-2"><button onClick={() => setCompressCollection('FE')} className={`px-4 py-2 rounded ${compressCollection === 'FE' ? 'bg-blue-600' : 'bg-gray-700'}`}>FE</button><button onClick={() => setCompressCollection('TS')} className={`px-4 py-2 rounded ${compressCollection === 'TS' ? 'bg-cyan-600' : 'bg-gray-700'}`}>TS</button></div></div><div><label className="block text-sm mb-1">Destino</label><input type="text" value={compressDestPath} onChange={(e) => setCompressDestPath(e.target.value)} className="w-full px-3 py-2 bg-gray-800 border border-gray-700 rounded" /></div><div><label className="block text-sm mb-1">Tamaño volumen</label><div className="flex gap-2"><button onClick={() => setCompressVolumeSize(1950)} className={`px-4 py-2 rounded ${compressVolumeSize === 1950 ? 'bg-purple-600' : 'bg-gray-700'}`}>~2 GB</button><button onClick={() => setCompressVolumeSize(3900)} className={`px-4 py-2 rounded ${compressVolumeSize === 3900 ? 'bg-purple-600' : 'bg-gray-700'}`}>~4 GB</button></div></div><div><label className="block text-sm mb-1">Formato</label><div className="flex gap-2">{['zip', '7z'].map(f => (<button key={f} onClick={() => setCompressFormat(f)} className={`px-3 py-1 rounded ${compressFormat === f ? 'bg-purple-600' : 'bg-gray-700'}`}>{f.toUpperCase()}</button>))}</div></div>
                             {compressProgress && (<div className="p-3 bg-gray-800/50 rounded border border-gray-700"><div className="text-sm mb-2 text-gray-300">{compressProgress.progress}</div><div className="w-full bg-gray-700 rounded-full h-5 overflow-hidden"><div className="bg-gradient-to-r from-purple-500 to-cyan-500 h-5 rounded-full transition-all duration-300 flex items-center justify-center" style={{ width: `${compressProgress.percent}%` }}><span className="text-xs text-white font-bold drop-shadow">{compressProgress.percent}%</span></div></div></div>)}
                             <div className="flex gap-2">
                                 <button onClick={startCompression} disabled={compressing} className={`px-4 py-2 rounded flex items-center gap-2 ${compressing ? 'bg-gray-600' : 'bg-orange-600 hover:bg-orange-500'}`}>{compressing ? <Icon name="loader" className="w-4 h-4 animate-spin" /> : <Icon name="archive" className="w-4 h-4" />}{compressing ? 'Comprimiendo...' : 'Comprimir'}</button>
@@ -1510,6 +2737,7 @@
                             </div></div></div>)}
 
 
+                        {activeTab === 'special' && <QuickBoundary><QuickTab /></QuickBoundary>}
                         {activeTab === 'multicopy' && (
                             <div className="h-full flex flex-col bg-black/30 border border-purple-500/30 rounded p-3 overflow-hidden">
                                 <h2 className="font-bold mb-3 flex items-center gap-2 shrink-0"><Icon name="copy" className="w-4 h-4 text-blue-400" />Multicopia v3 - Múltiples Orígenes y Destinos</h2>
@@ -1759,31 +2987,184 @@
                     {showProcessModal && selectedFile && (<div className="fixed inset-0 bg-black/60 flex items-center justify-center p-4 z-50"><div className="bg-gray-900 border border-purple-500/30 rounded max-w-3xl w-full max-h-[85vh] flex flex-col"><div className="p-3 border-b border-purple-500/20 flex justify-between"><div><h3 className="font-bold text-cyan-400 text-sm">Procesar</h3><p className="text-xs text-gray-400 truncate max-w-xl">{selectedFile.name}</p></div><button onClick={() => setShowProcessModal(false)}>✕</button></div><div className="flex-1 overflow-y-auto p-3">{['FE', 'TS'].map(col => (<div key={col} className="mb-3 border border-gray-700 rounded p-2"><h4 className="font-semibold text-xs mb-2 text-purple-400">{col}</h4><div className="space-y-1 max-h-48 overflow-y-auto">{selectedFile.suggested_paths?.[col]?.map((p, i) => (<label key={i} className="flex items-start gap-2 p-1.5 hover:bg-gray-800 rounded text-xs cursor-pointer"><input type="checkbox" checked={selectedDestinations[col]?.includes(p)} onChange={() => toggleDestination(col, p)} className="mt-0.5" /><span className="break-all">{p}</span></label>))}</div></div>))}</div><div className="p-3 border-t border-purple-500/20 flex justify-end gap-2"><button onClick={() => setShowProcessModal(false)} className="px-3 py-1 bg-gray-700 rounded text-xs">Cancelar</button><button onClick={processFile} disabled={processing} className="px-3 py-1 bg-green-600 rounded text-xs">{processing ? 'Copiando...' : 'Copiar'}</button></div></div></div>)}
                     
                     {/* Modal de Búsqueda Universal */}
-                    {showSearchModal && (<div className="fixed inset-0 bg-black/60 flex items-center justify-center p-4 z-50"><div className="bg-gray-900 border border-yellow-500/30 rounded max-w-4xl w-full max-h-[85vh] flex flex-col">
+                    {showSearchModal && (<div className="fixed inset-0 bg-black/60 flex items-center justify-center p-4 z-50"><div className="bg-gray-900 border border-yellow-500/30 rounded max-w-6xl w-full max-h-[85vh] flex flex-col">
                         <div className="p-4 border-b border-yellow-500/20 flex items-center gap-3">
                             <Icon name="search" className="w-5 h-5 text-yellow-400" />
                             <div className="flex-1 relative">
                                 <input type="text" placeholder="Buscar archivos en FE y TS..." value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && performSearch(searchQuery)} className="w-full px-3 py-2 pr-8 bg-gray-800 border border-gray-700 rounded text-sm" autoFocus />
                                 {searchQuery && <button onClick={() => { setSearchQuery(''); setSearchResults([]); }} className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400 hover:text-white" title="Limpiar búsqueda">✕</button>}
                             </div>
+                            <label className="flex items-center gap-2 px-3 py-2 bg-gray-800 border border-gray-700 rounded text-xs text-gray-200 whitespace-nowrap">
+                                <input type="checkbox" checked={searchShowCRC} onChange={(e) => setSearchShowCRC(e.target.checked)} />
+                                <span>CRC-32</span>
+                                {searchShowCRC && searchCrcLoading && <span className="text-gray-400">(calculando...)</span>}
+                            </label>
+                            {searchShowCRC && (
+                            <label className="flex items-center gap-2 px-3 py-2 bg-gray-800 border border-gray-700 rounded text-xs text-gray-200 whitespace-nowrap">
+                                <input type="checkbox" checked={searchShowDiscord} onChange={(e) => setSearchShowDiscord(e.target.checked)} />
+                                <span>Discordancias</span>
+                            </label>
+                            )}
                             <button onClick={() => performSearch(searchQuery)} disabled={searching} className="px-4 py-2 bg-yellow-600 hover:bg-yellow-500 rounded text-sm font-bold">{searching ? 'Buscando...' : 'Buscar'}</button>
-                            <button onClick={() => setShowSearchModal(false)} className="px-3 py-2 bg-red-700 hover:bg-red-600 rounded text-sm">Cerrar</button>
+                            <button onClick={() => { setShowSearchModal(false); setSearchShowCRC(false); }} className="px-3 py-2 bg-red-700 hover:bg-red-600 rounded text-sm">Cerrar</button>
                         </div>
                         <div className="flex-1 overflow-y-auto p-4">
                             {searchResults.length === 0 && !searching && searchQuery && <p className="text-gray-500 text-center py-8">No se encontraron resultados</p>}
                             {searchResults.length > 0 && <p className="text-xs text-gray-400 mb-2">{searchResults.length} resultados encontrados</p>}
-                            <div className="space-y-1">{searchResults.slice(0, 200).map((r, i) => (
-                                <div key={i} className="p-2 bg-gray-800/50 border border-gray-700/50 hover:border-yellow-500/50 rounded text-xs flex items-center gap-2">
-                                    <span className={`px-1.5 py-0.5 rounded text-xs font-bold ${r.collection === 'FE' ? 'bg-blue-600' : 'bg-cyan-600'}`}>{r.collection}</span>
-                                    <Icon name="file" className="w-3 h-3 text-green-400" />
-                                    <span className="flex-1 truncate font-medium cursor-pointer hover:text-yellow-400" onClick={() => navigateToSearchResult(r)} title="Ir a ubicación">{r.name}</span>
-                                    <span className="text-gray-500 truncate max-w-xs hidden md:inline">{r.relative_path}</span>
-                                    <div className="flex gap-1 ml-2">
-                                        {isEmulable(r.name) && <button onClick={(e) => { e.stopPropagation(); emulateSearchResult(r); }} className="px-2 py-1 bg-green-600 hover:bg-green-500 rounded" title="Emular"><Icon name="play" className="w-3 h-3" /></button>}
-                                        <button onClick={(e) => { e.stopPropagation(); copySearchResultToTemp(r); }} className="px-2 py-1 bg-orange-600 hover:bg-orange-500 rounded" title="Copiar a TEMP"><Icon name="copy" className="w-3 h-3" /></button>
-                                        <button onClick={() => navigateToSearchResult(r)} className="px-2 py-1 bg-purple-600 hover:bg-purple-500 rounded" title="Ir a carpeta"><Icon name="folder" className="w-3 h-3" /></button>
+                            {searchShowCRC && searchShowDiscord && (searchDiscord.sameNameDiffCRC.length > 0 || searchDiscord.sameCRCDiffName.length > 0) && (
+                            <div className="mb-3 p-3 bg-yellow-900/20 border border-yellow-500/30 rounded text-xs">
+                                <div className="font-bold text-yellow-300 mb-2">⚠ Discordancias detectadas (en los primeros {Math.min(200, searchResults.length)} resultados)</div>
+
+                                {searchDiscord.sameNameDiffCRC.length > 0 && (
+                                    <div className="mb-2">
+                                        <div className="font-bold text-yellow-200 mb-1">Mismo nombre, CRC distintos</div>
+                                        <div className="space-y-1 max-h-72 overflow-y-auto pr-1">
+                                            {searchDiscord.sameNameDiffCRC.map((g, idx) => (
+                                                <details key={idx} className="bg-gray-900/40 border border-yellow-500/20 rounded p-2">
+                                                    <summary className="cursor-pointer select-none">
+                                                        <span className="font-medium">{g.name}</span>
+                                                        <span className="text-gray-300 ml-2">({g.variants.length} CRC / {g.total} rutas)</span>
+                                                    </summary>
+                                                    <div className="mt-2 space-y-2">
+                                                        {g.variants.map((v, j) => (
+                                                            <div key={j} className="pl-2">
+                                                                <div className="text-gray-200">
+                                                                    <span className="font-bold">CRC-32 {v.crc}</span>
+                                                                    {(() => {
+                                                                        const majority = g.variants?.[0]?.crc;
+                                                                        if (!majority || searchReplaceBusy) return null;
+                                                                        if (v.crc === majority) return null;
+                                                                        return (
+                                                                            <span className="ml-2 space-x-2">
+                                                                                <button
+                                                                                    className="px-2 py-0.5 rounded border border-yellow-500/30 bg-yellow-900/20 hover:bg-yellow-900/30"
+                                                                                    onClick={(e) => { e.preventDefault(); e.stopPropagation(); replaceSameNameCRC(g, v.crc, majority); }}
+                                                                                >
+                                                                                    Reemplazar {v.crc} → {majority}
+                                                                                </button>
+                                                                                <button
+                                                                                    className="px-2 py-0.5 rounded border border-yellow-500/30 bg-yellow-900/10 hover:bg-yellow-900/20"
+                                                                                    onClick={(e) => { e.preventDefault(); e.stopPropagation(); replaceSameNameCRC(g, majority, v.crc); }}
+                                                                                >
+                                                                                    Reemplazar {majority} → {v.crc}
+                                                                                </button>
+                                                                            </span>
+                                                                        );
+                                                                    })()}
+
+                                                                    <span className="text-gray-400 ml-2">({v.count} ruta(s))</span>
+                                                                    <button
+                                                                        className="ml-2 px-2 py-0.5 rounded border border-red-500/30 bg-red-900/10 hover:bg-red-900/20 text-red-200"
+                                                                        disabled={searchReplaceBusy}
+                                                                        onClick={(e) => { e.preventDefault(); e.stopPropagation(); deleteBatchFiles((v.locations||[]).map(x => x.full_path), `Nombre: ${g.name}
+CRC: ${v.crc}`); }}
+                                                                    >
+                                                                        Borrar estos
+                                                                    </button>
+                                                                </div>
+                                                                <div className="mt-1 pl-2 space-y-0.5 max-h-40 overflow-y-auto pr-1">
+                                                                    {v.locations.map((loc, k) => { const r = normalizeLocToResult(loc); return (
+                                                                        <div key={k} className="flex items-center justify-between gap-2">
+                                                                        <div className="text-[11px] text-gray-400 truncate" title={loc.full_path}>
+                                                                            <span className={`inline-block px-1.5 py-0.5 rounded text-[10px] text-white mr-2 ${loc.collection === 'FE' ? 'bg-blue-600' : 'bg-cyan-600'}`}>{loc.collection}</span>
+                                                                            {loc.relative_path}
+                                                                        </div>
+                                                                        <div className="flex gap-1 flex-shrink-0">
+                                                                            {isEmulable((r.name || '')) && <button onClick={(e) => { e.stopPropagation(); emulateSearchResult(r); }} className="px-2 py-1 text-white text-xs bg-green-600 hover:bg-green-500 rounded" title="Emular"><Icon name="play" className="w-3 h-3" /></button>}
+                                                                            <button onClick={(e) => { e.stopPropagation(); copySearchResultToTemp(r); }} className="px-2 py-1 text-white text-xs bg-orange-600 hover:bg-orange-500 rounded" title="Copiar a TEMP"><Icon name="copy" className="w-3 h-3" /></button>
+                                                                        </div>
+                                                                    </div>
+                                                                    ); })}
+
+                                                                </div>
+                                                            </div>
+                                                        ))}
+                                                    </div>
+                                                </details>
+                                            ))}
+
+                                        </div>
                                     </div>
-                                </div>
+                                )}
+
+                                {searchDiscord.sameCRCDiffName.length > 0 && (
+                                    <div>
+                                        <div className="font-bold text-yellow-200 mb-1">Mismo CRC, nombres distintos</div>
+                                        <div className="space-y-1 max-h-72 overflow-y-auto pr-1">
+                                            {searchDiscord.sameCRCDiffName.map((g, idx) => (
+                                                <details key={idx} className="bg-gray-900/40 border border-yellow-500/20 rounded p-2">
+                                                    <summary className="cursor-pointer select-none">
+                                                        <span className="font-bold">CRC-32 {g.crc}</span>
+                                                        <span className="text-gray-300 ml-2">({g.names.length} nombres / {g.total} rutas)</span>
+                                                    </summary>
+                                                    <div className="mt-2 space-y-2">
+                                                        {g.names.map((n, j) => (
+                                                            <div key={j} className="pl-2">
+                                                                <div className="text-gray-200">
+                                                                    <span className="font-medium">{n.name}</span>
+                                                                    <span className="text-gray-400 ml-2">({n.count} ruta(s))</span>
+                                                                    <button
+                                                                        className="ml-2 px-2 py-0.5 rounded border border-red-500/30 bg-red-900/10 hover:bg-red-900/20 text-red-200"
+                                                                        disabled={searchReplaceBusy}
+                                                                        onClick={(e) => { e.preventDefault(); e.stopPropagation(); deleteBatchFiles((n.locations||[]).map(x => x.full_path), `CRC: ${g.crc}
+Nombre: ${n.name}`); }}
+                                                                    >
+                                                                        Borrar esta variante
+                                                                    </button>
+                                                                </div>
+                                                                <div className="mt-1 pl-2 space-y-0.5 max-h-40 overflow-y-auto pr-1">
+                                                                    {n.locations.map((loc, k) => { const r = normalizeLocToResult(loc); return (
+                                                                        <div key={k} className="flex items-center justify-between gap-2">
+                                                                        <div className="text-[11px] text-gray-400 truncate" title={loc.full_path}>
+                                                                            <span className={`inline-block px-1.5 py-0.5 rounded text-[10px] text-white mr-2 ${loc.collection === 'FE' ? 'bg-blue-600' : 'bg-cyan-600'}`}>{loc.collection}</span>
+                                                                            {loc.relative_path}
+                                                                        </div>
+                                                                        <div className="flex gap-1 flex-shrink-0">
+                                                                            {isEmulable((r.name || '')) && <button onClick={(e) => { e.stopPropagation(); emulateSearchResult(r); }} className="px-2 py-1 text-white text-xs bg-green-600 hover:bg-green-500 rounded" title="Emular"><Icon name="play" className="w-3 h-3" /></button>}
+                                                                            <button onClick={(e) => { e.stopPropagation(); copySearchResultToTemp(r); }} className="px-2 py-1 text-white text-xs bg-orange-600 hover:bg-orange-500 rounded" title="Copiar a TEMP"><Icon name="copy" className="w-3 h-3" /></button>
+                                                                        </div>
+                                                                    </div>
+                                                                    ); })}
+
+                                                                </div>
+                                                            </div>
+                                                        ))}
+                                                    </div>
+                                                </details>
+                                            ))}
+
+                                        </div>
+                                    </div>
+                                )}
+                            </div>
+                        )}
+                            <div className="space-y-1">{searchResults.slice(0, 200).map((r, i) => (
+                                <div key={i} className="p-2 bg-gray-800/50 border border-gray-700/50 hover:border-yellow-500/50 rounded text-xs">
+    <div className="flex items-center gap-2">
+        <span className={`px-1.5 py-0.5 rounded text-xs font-bold ${r.collection === 'FE' ? 'bg-blue-600' : 'bg-cyan-600'}`}>{r.collection}</span>
+        <Icon name="file" className="w-3 h-3 text-green-400" />
+        <span className="flex-1 truncate font-medium cursor-pointer hover:text-yellow-400" onClick={() => navigateToSearchResult(r)} title={r.full_path || 'Ir a ubicación'}>
+            {r.name}
+            {searchShowCRC && (() => {
+                const { txt, isMinority } = getSearchCRCDisplay(r);
+                return (
+                    <span className={`${isMinority ? 'text-red-400 font-bold' : 'text-gray-300'} ml-2 whitespace-nowrap`}>
+                        [CRC-32 {txt}]
+                    </span>
+                );
+            })()}
+        </span>
+        <div className="flex gap-1 ml-2">
+            {isEmulable(r.name) && <button onClick={(e) => { e.stopPropagation(); emulateSearchResult(r); }} className="px-2 py-1 bg-green-600 hover:bg-green-500 rounded" title="Emular"><Icon name="play" className="w-3 h-3" /></button>}
+            <button onClick={(e) => { e.stopPropagation(); copySearchResultToTemp(r); }} className="px-2 py-1 bg-orange-600 hover:bg-orange-500 rounded" title="Copiar a TEMP"><Icon name="copy" className="w-3 h-3" /></button>
+            <button onClick={() => navigateToSearchResult(r)} className="px-2 py-1 bg-purple-600 hover:bg-purple-500 rounded" title="Ir a carpeta"><Icon name="folder" className="w-3 h-3" /></button>
+        </div>
+    </div>
+    <div className="mt-1 ml-7 text-[11px] text-gray-400 truncate" title={r.full_path || r.relative_path}>
+        {r.relative_path}
+        {searchShowCRC && searchCrcMap[r.full_path]?.error && <span className="text-red-400 ml-2">({searchCrcMap[r.full_path]?.error})</span>}
+    </div>
+</div>
                             ))}</div>
                             {searchResults.length > 200 && <p className="text-xs text-yellow-500 mt-2 text-center">Mostrando 200 de {searchResults.length} resultados</p>}
                         </div>

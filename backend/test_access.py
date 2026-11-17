@@ -3,11 +3,11 @@ import sys
 
 # Mock config
 CONFIG = {
-    'FE_PATH': r'c:\ZX\ZX_v40.9_FE',
-    'TS_PATH': r'c:\ZX\ZX_v40.9_TS',
-    'TEMP_PATH': r'c:\ZX\TEMP',
-    'TS_TOSEC_SUBPATH': 'TOSEC_v40.9',
-    'BACKUP_PATH': r'C:\ZX\Backups'
+    'FE_PATH': r'c:\ZX\TOSEC\ZX_v41.1_FE',
+    'TS_PATH': r'c:\ZX\TOSEC\ZX_v41.1_TS',
+    'TEMP_PATH': r'c:\ZX\TOSEC\TEMP',
+    'TS_TOSEC_SUBPATH': 'TOSEC_v41.1',
+    'BACKUP_PATH': r'C:\ZX\TOSEC\Backups'
 }
 
 def check_access(full_path):
@@ -25,5 +25,5 @@ def check_access(full_path):
     return is_allowed
 
 # Test cases
-check_access(r'c:\ZX\ZX_v40.9_TS')
-check_access(r'c:\ZX\ZX_v40.9_TS\TOSEC_v40.9')
+check_access(r'c:\ZX\TOSEC\ZX_v41.1_TS')
+check_access(r'c:\ZX\TOSEC\ZX_v41.1_TS\TOSEC_v41.1')

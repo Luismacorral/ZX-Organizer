@@ -8,9 +8,9 @@ from scanner import DirectoryScanner
 
 # Configuración de prueba
 config = {
-    'FE_PATH': r'c:\ZX\ZX_v40.9_FE',
-    'TS_PATH': r'c:\ZX\ZX_v40.9_TS',
-    'TEMP_PATH': r'c:\ZX\TEMP'
+    'FE_PATH': r'c:\ZX\TOSEC\ZX_v41.1_FE',
+    'TS_PATH': r'c:\ZX\TOSEC\ZX_v41.1_TS',
+    'TEMP_PATH': r'c:\ZX\TOSEC\TEMP'
 }
 
 scanner = DirectoryScanner(config)
@@ -45,6 +45,6 @@ if 'SPEKKU - STAR CRYS' in carpetas_path:
     print("✅ CORRECTO: El archivo se copiará a la carpeta de rango 'SPEKKU - STAR CRYS'")
 elif 'SPRINGELR' in carpetas_path and 'SPEKKU' not in carpetas_path:
     print("❌ INCORRECTO: El archivo se está copiando a una carpeta individual en lugar de a un rango")
-    print("   Debería ir a: TOSEC_v40.9/00 CARPETAS/S/SPEKKU - STAR CRYS/")
+    print("   Debería ir a: TOSEC_v41.1/00 CARPETAS/S/SPEKKU - STAR CRYS/")
 else:
     print(f"⚠️  REVISAR: {carpetas_path}")

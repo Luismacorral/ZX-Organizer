@@ -8,8 +8,8 @@ config = {'TS_PATH': 'test_ts', 'FE_PATH': 'test_fe'}
 scanner = DirectoryScanner(config)
 
 # Setup test directories
-base_path_f = "test_ts/TOSEC_v40.9/02 CLASICOS/ALFABETO CLASICOS/F/TAPs"
-base_path_n = "test_ts/TOSEC_v40.9/02 CLASICOS/ALFABETO CLASICOS/N/TAPs"
+base_path_f = "test_ts/TOSEC_v41.1/02 CLASICOS/ALFABETO CLASICOS/F/TAPs"
+base_path_n = "test_ts/TOSEC_v41.1/02 CLASICOS/ALFABETO CLASICOS/N/TAPs"
 
 os.makedirs(base_path_f, exist_ok=True)
 os.makedirs(base_path_n, exist_ok=True)

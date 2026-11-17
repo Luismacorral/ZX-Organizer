@@ -49,7 +49,7 @@ def test_browse():
     print("\nTesting TS Root Access...")
     try:
         # We know the TS path from config/scanner defaults
-        ts_path = r'c:\ZX\ZX_v40.9_TS'
+        ts_path = r'c:\ZX\TOSEC\ZX_v41.1_TS'
         r = requests.get(f"{API_BASE}/multicopy/browse/{ts_path}")
         if r.status_code == 200:
             print(f"TS Root ({ts_path}): OK")

@@ -22,7 +22,7 @@ def create_folder_route(app, CONFIG, cache):
         if collection not in ['FE', 'TS']:
             return jsonify({'error': 'Invalid collection'}), 400
             
-        base_path = CONFIG['FE_PATH'] if collection == 'FE' else os.path.join(CONFIG['TS_PATH'], CONFIG.get('TS_TOSEC_SUBPATH', 'TOSEC_v40.9'))
+        base_path = CONFIG['FE_PATH'] if collection == 'FE' else os.path.join(CONFIG['TS_PATH'], CONFIG.get('TS_TOSEC_SUBPATH', 'TOSEC_v41.1'))
         full_path = os.path.join(base_path, path, folder_name) if path else os.path.join(base_path, folder_name)
         
         try:

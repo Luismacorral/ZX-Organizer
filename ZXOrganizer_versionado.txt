@@ -1,0 +1,128 @@
+ZX Organizer — Versionado automático TOSEC (FE/TS/UPDATES_TOSEC)
+======================================================
+
+Objetivo
+--------
+Evitar tener que cambiar rutas manualmente cada mes cuando renombramos:
+  v41.1 -> v41.2 -> v41.3 -> ...
+
+La app usa:
+  1) ROOT fijo (por defecto C:\ZX\TOSEC)
+  2) VERSION activa (ej. 41.2)
+Y a partir de eso construye automáticamente las rutas.
+
+Estructura esperada (para una versión X.Y)
+------------------------------------------
+Para que una versión se considere “válida” y pueda auto-aplicarse, deben existir
+todas estas rutas (4/4):
+
+TOSEC (principal):
+  - C:\ZX\TOSEC\ZX_vX.Y_FE\
+  - C:\ZX\TOSEC\ZX_vX.Y_TS\TOSEC_vX.Y\
+
+UPDATES_TOSEC (paralelo):
+  - C:\ZX\TOSEC\UPDATES_TOSEC\ZX_vX.Y_FE\
+  - C:\ZX\TOSEC\UPDATES_TOSEC\ZX_vX.Y_TS\TOSEC_vX.Y\
+
+Si falta cualquiera (por ejemplo renombraste ZX_vX.Y_TS pero dentro sigue
+TOSEC_vX.(Y-1)), la app NO considerará esa versión como válida.
+
+Cómo funciona la detección
+--------------------------
+- La app busca versiones disponibles listando carpetas bajo:
+    C:\ZX\TOSEC
+    C:\ZX\TOSEC\UPDATES_TOSEC
+- Extrae versiones a partir de nombres tipo:
+    ZX_v41.2_FE
+    ZX_v41.2_TS
+- Valida que exista también TOSEC_v41.2 dentro de la TS.
+- Solo propone/usa versiones “completas” en ambos árboles (TOSEC + UPDATES).
+
+Auto-aplicar (modo “no me quiero acordar”)
+------------------------------------------
+Si AUTO_APPLY_VERSION=true, la app auto-aplica la versión detectada MÁS RECIENTE
+cuando ocurre esto:
+  1) La versión configurada ya no existe (rutas faltan / paths_ok=false)
+  2) Hay una versión válida detectada
+  3) La detectada es mayor que la configurada
+
+Ejemplo:
+  Configurada 41.2 -> renombras todo a 41.3 -> la app ve que 41.2 ya no existe
+  y auto-aplica 41.3.
+
+Dónde se guarda la configuración
+--------------------------------
+La app guarda root/version/auto_apply en:
+  %APPDATA%\ZXOrganizer\config.json
+(En algunos casos puede usar LOCALAPPDATA si APPDATA no está disponible.)
+
+Endpoints útiles
+----------------
+1) Ver estado:
+   GET  http://127.0.0.1:5000/api/version/status
+
+   Campos importantes:
+   - configured_version: la que está usando la app
+   - detected_latest_version: la más reciente detectada
+   - paths_ok: true/false (si existen las rutas)
+   - missing: lista de rutas que faltan
+   - available_versions: versiones válidas encontradas
+   - suggest_update: true/false (si hay versión superior)
+
+2) Aplicar versión:
+   POST http://127.0.0.1:5000/api/version/apply
+
+   Ejemplos (PowerShell):
+
+   - Aplicar la detectada automáticamente:
+     Invoke-RestMethod -Method Post "http://127.0.0.1:5000/api/version/apply" `
+       -ContentType "application/json" `
+       -Body '{"mode":"auto","persist":true}'
+
+   - Activar auto-aplicar para futuras veces:
+     Invoke-RestMethod -Method Post "http://127.0.0.1:5000/api/version/apply" `
+       -ContentType "application/json" `
+       -Body '{"mode":"auto","auto_apply_version":true,"persist":true}'
+
+   - Aplicar una versión concreta:
+     Invoke-RestMethod -Method Post "http://127.0.0.1:5000/api/version/apply" `
+       -ContentType "application/json" `
+       -Body '{"version":"41.2","persist":true}'
+
+Variables de entorno (opcional)
+------------------------------
+Puedes forzar valores por entorno (tienen prioridad):
+  ZX_ROOT       -> root (ej. C:\ZX\TOSEC)
+  ZX_VERSION    -> versión (ej. 41.2)
+  ZX_FE_PATH    -> ruta FE (si la forzas, manda sobre el derivado)
+  ZX_TS_PATH    -> ruta TS (si la forzas, manda sobre el derivado)
+  ZX_TS_TOSEC_SUBPATH -> subcarpeta TOSEC (ej. TOSEC_v41.2)
+  ZX_UPDATES_TOSEC_PATH -> ruta UPDATES_TOSEC (si la forzas)
+
+Recomendación: si quieres simplicidad, NO fuerces FE/TS por entorno.
+Solo usa root+versión.
+
+Checklist mensual (rápido)
+--------------------------
+1) Renombrar carpetas (TOSEC y UPDATES_TOSEC), asegurando TOSEC_vX.Y en TS:
+   - ZX_vX.Y_FE
+   - ZX_vX.Y_TS\TOSEC_vX.Y
+   - UPDATES_TOSEC\ZX_vX.Y_FE
+   - UPDATES_TOSEC\ZX_vX.Y_TS\TOSEC_vX.Y
+
+2) Abrir la app.
+   - Si auto-aplicar está activo, debería ajustarse sola.
+   - Si no, comprobar:
+     http://127.0.0.1:5000/api/version/status
+     y aplicar con /api/version/apply.
+
+Troubleshooting
+---------------
+- “El explorador no muestra nada”:
+  Normalmente la app sigue en versión antigua. Mira /api/version/status.
+- detected_latest_version sale vacío:
+  Falta alguna de las 4 rutas o el subdir TOSEC_vX.Y.
+- Después de aplicar versión, sigo viendo lo mismo:
+  Pulsa Refresh en la UI o reinicia la app (para limpiar cachés del frontend).
+
+Fin.
