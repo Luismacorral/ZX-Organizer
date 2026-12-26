@@ -50,7 +50,8 @@ echo No hay cambios nuevos que guardar.
 :subir
 echo.
 echo Subiendo a GitHub...
-git push -u origin main
+rem Usa el gestor de credenciales actual de Git ("manager"); el antiguo "manager-core" ya no existe
+git -c credential.helper= -c credential.helper=manager push -u origin main
 if errorlevel 1 goto errorpush
 echo.
 echo Listo: GitHub tiene la ultima version.
@@ -74,8 +75,8 @@ goto fin
 
 :errorpush
 echo.
-echo No se ha podido subir a GitHub. Si es la primera vez, puede que se abra una
-echo ventana para iniciar sesion en GitHub: hazlo y vuelve a ejecutar este archivo.
+echo No se ha podido subir a GitHub. Lo normal es que se abra una ventana o el navegador
+echo para iniciar sesion en GitHub: hazlo y vuelve a ejecutar este archivo.
 echo Si no se abre nada, copia lo que sale arriba y pasaselo a Claude.
 
 :fin
