@@ -1,0 +1,4 @@
+Scripts que ya cumplieron su funcion (repartos y renombrados ya hechos).
+NO se ejecutan desde aqui: esperan estar en la carpeta principal de ZX Organizer.
+Si alguna vez hace falta uno, copialo a la carpeta principal y ejecutalo alli.
+Ojo: repartir_rangos_TS_2026.bat reparte 2026 en los 4 rangos ANTIGUOS: no lo uses.

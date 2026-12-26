@@ -9,9 +9,9 @@ import shutil
 class DirectoryScanner:
     """Clase para escanear y analizar la estructura de carpetas TOSEC"""
     
-    VALID_EXTENSIONS = {'.tap', '.tzx', '.z80', '.sna', '.dsk', '.trd', '.scl', '.img', '.zip'}
+    VALID_EXTENSIONS = {'.tap', '.tzx', '.z80', '.sna', '.dsk', '.trd', '.scl', '.mgt', '.img', '.zip'}
     # Extensiones para procesamiento TOSEC (sin .zip ni archivos comprimidos)
-    TOSEC_EXTENSIONS = {'.tap', '.tzx', '.z80', '.sna', '.dsk', '.trd', '.scl', '.img'}
+    TOSEC_EXTENSIONS = {'.tap', '.tzx', '.z80', '.sna', '.dsk', '.trd', '.scl', '.mgt', '.img'}
     # Archivos comunes que se muestran pero no se procesan automáticamente
     COMMON_EXTENSIONS = {'.pdf', '.jpg', '.jpeg', '.png', '.gif', '.bmp', '.txt', '.doc', '.docx', '.xls', '.xlsx', '.7z', '.rar', '.tar', '.gz'}
     ALL_DISPLAYABLE = VALID_EXTENSIONS | COMMON_EXTENSIONS
@@ -25,6 +25,7 @@ class DirectoryScanner:
         '.dsk': 'DISCOS',
         '.trd': 'DISCOS',
         '.scl': 'DISCOS',
+        '.mgt': 'DISCOS',   # disco +D / DISCiPLE
         '.rom': 'ROMs',
         '.img': 'OTROS',
         '.zip': 'OTROS'
@@ -39,6 +40,7 @@ class DirectoryScanner:
         '.dsk': 'DSK',
         '.trd': 'TRD',
         '.scl': 'SCL',
+        '.mgt': 'MGT',      # disco +D / DISCiPLE
         '.rom': 'ROM',
         '.img': 'OTROS',
         '.zip': 'OTROS',
@@ -176,6 +178,9 @@ class DirectoryScanner:
                         pass
                 if ver:
                     p = os.path.join(base, f"ZX_v{ver}_FE")
+                    if not os.path.isdir(p):   # la copia puede tener aún otra versión en el nombre
+                        import versiones
+                        p = versiones.resolve(base, "FE", ver, with_tosec_sub=False) or p
                     label = "NAS_RETRO" if "retro" in base.lower() else ("NAS_SSDEXT01" if "ssdext01" in base.lower() else "MIRROR")
                     _add(label, p)
 
@@ -193,6 +198,9 @@ class DirectoryScanner:
                         pass
                 if ver:
                     p = os.path.join(base, f"ZX_v{ver}_TS")
+                    if not os.path.isdir(p):   # la copia puede tener aún otra versión en el nombre
+                        import versiones
+                        p = versiones.resolve(base, "TS", ver, with_tosec_sub=False) or p
                     label = "NAS_RETRO" if "retro" in base.lower() else ("NAS_SSDEXT01" if "ssdext01" in base.lower() else "MIRROR")
                     _add(label, p)
 
@@ -811,10 +819,25 @@ class DirectoryScanner:
         
         return None
 
+    def _disks_folder_name(self, year_path: str) -> str:
+        """Carpeta de discos de un año de FE: '_DISCOS' (sale encima de los rangos, p. ej. en 2026)
+        o 'DISCOS'. Se usa la que exista; si no hay ninguna, '_DISCOS' cuando el año está
+        repartido en rangos alfabéticos y 'DISCOS' cuando no."""
+        try:
+            subs = [f for f in os.listdir(year_path) if os.path.isdir(os.path.join(year_path, f))]
+        except OSError:
+            return "DISCOS"
+        low = {f.upper(): f for f in subs}
+        if "_DISCOS" in low:
+            return low["_DISCOS"]
+        if "DISCOS" in low:
+            return low["DISCOS"]
+        return "_DISCOS" if any(self._is_range_folder(f) for f in subs) else "DISCOS"
+
     def _find_letter_range_folder(self, base_path: str, title: str) -> Optional[str]:
         """
         Busca carpeta de rango por letra inicial (123-L o M-Z)
-        Para la estructura de AÑOS en TS (especialmente 2019-2025)
+        Para la estructura de AÑOS (TS, y en FE los años repartidos en rangos)
         """
         if not os.path.exists(base_path):
             return None
@@ -1029,12 +1052,28 @@ class DirectoryScanner:
         
         suggestions['FE'].append(f"00 TOSEC ALL/TIPOS DE ARCHIVO/{file_type_fe}/{letter}/{filename}")
         
+        # Discos (.dsk, .trd, .scl, .mgt) en 01 AÑOS de FE: van a una carpeta DISCOS
+        #   clásicos -> <año>/<letra>/DISCOS     homebrew -> <año>/DISCOS (fuera de los rangos)
+        is_disk = (file_type_ts == 'DISCOS')
         for year in years:
             if 1982 <= year <= 1993:
-                suggestions['FE'].append(f"01 AÑOS/1982-1993 CLASICOS/{year}/{letter}/{filename}")
+                if is_disk:
+                    suggestions['FE'].append(f"01 AÑOS/1982-1993 CLASICOS/{year}/{letter}/DISCOS/{filename}")
+                else:
+                    suggestions['FE'].append(f"01 AÑOS/1982-1993 CLASICOS/{year}/{letter}/{filename}")
             elif year >= 1994:
                 decade = self._get_decade_range(year)
-                suggestions['FE'].append(f"01 AÑOS/1994-20XX HOMEBREW/{decade}/{year}/{filename}")
+                # Si el año está repartido en rangos ([123-D], [E-L]...), usar el que toque,
+                # igual que en TS. Si no hay rangos, el archivo va suelto en la carpeta del año.
+                fe_homebrew_year_path = os.path.join(self.config['FE_PATH'], f"01 AÑOS/1994-20XX HOMEBREW/{decade}/{year}")
+                fe_letter_range = None if is_disk else self._find_letter_range_folder(fe_homebrew_year_path, title)
+                if is_disk:
+                    disks = self._disks_folder_name(fe_homebrew_year_path)
+                    suggestions['FE'].append(f"01 AÑOS/1994-20XX HOMEBREW/{decade}/{year}/{disks}/{filename}")
+                elif fe_letter_range:
+                    suggestions['FE'].append(f"01 AÑOS/1994-20XX HOMEBREW/{decade}/{year}/{fe_letter_range}/{filename}")
+                else:
+                    suggestions['FE'].append(f"01 AÑOS/1994-20XX HOMEBREW/{decade}/{year}/{filename}")
         
         # 02 CLASICOS FE - Usa file_type_ts (TAPs, TZXs, DISCOS) igual que TS
         if any(1982 <= y <= 1993 for y in years):

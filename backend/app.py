@@ -1,3 +1,10 @@
+import sys as _sys
+# Que los mensajes con emojis/acentos no tumben el servidor si la salida va a un archivo o a pythonw
+for _s in (_sys.stdout, _sys.stderr):
+    try:
+        _s.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 from flask import Flask, jsonify, send_from_directory, request, Response
 from flask_cors import CORS
 from urllib.parse import quote
@@ -49,13 +56,17 @@ def _detect_frontend_dir() -> Path:
 FRONTEND_DIR = _detect_frontend_dir()
 
 app = Flask(__name__)
-CORS(app)
+# Solo la propia aplicación (abierta en este PC) puede llamar al servidor; otras webs, no.
+CORS(app, origins=[r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$"])
 
 # Marcador de versión para verificar que el backend cargado incluye fixes recientes.
 FEATURE_FLAGS = {
     "substitute": "rename-delete-v3-preserve-case",
     "staging": "conv-as-staging-v1",
     "smart": "copia-rapida-v3",
+    "finder": "buscador-v1",
+    "news": "novedades-v1",
+    "vtrd": "vtrd-v1",
 }
 # =========================
 # VERSIONING (ROOT + VERSION)
@@ -520,6 +531,9 @@ _DEFAULT_MIRROR_BASES: List[Dict[str, str]] = _parse_mirror_bases_from_env() or 
 def _norm_subpath(p: str) -> str:
     return str(p or "").replace("/", os.sep).replace("\\", os.sep)
 
+import versiones as _versiones
+
+
 def _mirror_targets(mode: str, collection: str) -> List[Dict[str, str]]:
     """
     mode:
@@ -556,10 +570,15 @@ def _mirror_targets(mode: str, collection: str) -> List[Dict[str, str]]:
             base = os.path.join(root, f"ZX_v{ver}_{coll}")
             if coll == "TS" and ts_sub:
                 base = os.path.join(base, ts_sub)
+            # si en la copia la carpeta aún tiene otra versión en el nombre, usar la que haya
+            if not os.path.isdir(base):
+                base = _versiones.resolve(root, coll, ver) or base
         else:
             base = os.path.join(root, "UPDATES_TOSEC", f"ZX_v{ver}_{coll}")
             if coll == "TS" and ts_sub:
                 base = os.path.join(base, ts_sub)
+            if not os.path.isdir(base):
+                base = _versiones.resolve(os.path.join(root, "UPDATES_TOSEC"), coll, ver) or base
 
         out.append({"label": label, "base_path": base})
 
@@ -1180,11 +1199,15 @@ def delete_temp_file():
     stage_path = get_stage_path(src_name)
     try:
         file_path = os.path.join(stage_path, filename)
-        if not os.path.exists(file_path):
+        if not _inside_any(file_path, [stage_path]):
+            return jsonify({'success': False, 'error': 'Ruta no permitida'}), 403
+        if not os.path.isfile(file_path):
             return jsonify({'success': False, 'error': 'Archivo no encontrado'}), 404
-        os.remove(file_path)
+        where = _to_trash(file_path)
         cache[src_name] = None
-        return jsonify({'success': True, 'message': f'Archivo {filename} eliminado de {src_name}'})
+        return jsonify({'success': True, 'message': f'Archivo {filename} quitado de {src_name}'
+                        + (' (está en la papelera)' if where == 'papelera' else f' (apartado en {where})'),
+                        'trash': where})
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)}), 500
 
@@ -1829,6 +1852,52 @@ def multicopy_files():
 
 # ============== GESTIÓN DE ARCHIVOS/CARPETAS ==============
 
+def _inside_any(path: str, roots) -> bool:
+    """¿path está DENTRO de alguna de las raíces? (sin trucos de '..' ni prefijos parecidos)"""
+    return any(r and _is_under(path, r) and _norm_abs(path) != _norm_abs(r) for r in roots)
+
+
+def _to_trash(path: str) -> str:
+    """Quita un archivo o carpeta sin borrarlo del todo.
+    Un ARCHIVO de un disco local de Windows va a la Papelera de reciclaje. Las CARPETAS (y lo que
+    no pueda ir a la papelera: unidad de red...) se mueven a Backups\\_PAPELERA\\<fecha>, que en el
+    mismo disco es instantáneo y no depende del tamaño de la papelera. Devuelve dónde ha ido."""
+    path = os.path.abspath(path)
+    is_net = path.startswith("\\\\") or path.startswith("//")
+    if os.name == "nt" and not is_net and os.path.isfile(path):
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class SHFILEOPSTRUCTW(ctypes.Structure):
+                _fields_ = [("hwnd", wintypes.HWND), ("wFunc", wintypes.UINT),
+                            ("pFrom", wintypes.LPCWSTR), ("pTo", wintypes.LPCWSTR),
+                            ("fFlags", ctypes.c_uint16), ("fAnyOperationsAborted", wintypes.BOOL),
+                            ("hNameMappings", ctypes.c_void_p), ("lpszProgressTitle", wintypes.LPCWSTR)]
+            FO_DELETE, FOF_SILENT, FOF_NOCONFIRMATION, FOF_ALLOWUNDO, FOF_NOERRORUI = 3, 4, 16, 64, 1024
+            FOF_WANTNUKEWARNING = 0x4000   # si no cabe en la papelera, preguntar antes de borrar del todo
+            op = SHFILEOPSTRUCTW(None, FO_DELETE, path + "\0", None,
+                                 FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI | FOF_WANTNUKEWARNING,
+                                 False, None, None)
+            if ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op)) == 0 and not op.fAnyOperationsAborted \
+                    and not os.path.exists(path):
+                return "papelera"
+        except Exception as e:
+            print(f"[papelera] {e}")
+    # plan B: apartar a una carpeta _PAPELERA
+    stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    dest_dir = os.path.join(CONFIG.get("BACKUP_PATH") or r"C:\ZX\TOSEC\Backups", "_PAPELERA", stamp)
+    os.makedirs(dest_dir, exist_ok=True)
+    dest = os.path.join(dest_dir, os.path.basename(path.rstrip("\\/")))
+    i = 2
+    while os.path.exists(dest):
+        b, e = os.path.splitext(os.path.basename(path.rstrip("\\/")))
+        dest = os.path.join(dest_dir, f"{b} ({i}){e}")
+        i += 1
+    shutil.move(path, dest)
+    return dest
+
+
 @app.route('/api/folder/create', methods=['POST'])
 def create_folder():
     data = request.get_json()
@@ -1876,21 +1945,21 @@ def delete_folder():
     if not os.path.exists(target_path):
         return jsonify({'error': 'Carpeta no encontrada'}), 404
     
-    # Verificar que está dentro de las rutas permitidas
+    # Verificar que está DENTRO de las rutas permitidas (nunca la raíz de una colección)
     allowed_roots = [CONFIG.get('FE_PATH', ''), CONFIG.get('TS_PATH', ''), CONFIG.get('TEMP_PATH', '')]
-    is_allowed = any(os.path.normpath(target_path).lower().startswith(os.path.normpath(root).lower()) for root in allowed_roots if root)
-    
-    if not is_allowed:
+    if not os.path.isdir(target_path) or not _inside_any(target_path, allowed_roots):
         return jsonify({'error': 'Ruta no permitida'}), 403
     
     try:
+        where = None
         if force:
-            shutil.rmtree(target_path)
+            where = _to_trash(target_path)   # con contenido: a la papelera, no se borra del todo
         else:
             os.rmdir(target_path)
         cache['FE'] = None
         cache['TS'] = None
-        return jsonify({'success': True, 'message': 'Carpeta eliminada'})
+        msg = 'Carpeta eliminada' + (' (está en la papelera)' if where == 'papelera' else f' (apartada en {where})' if where else '')
+        return jsonify({'success': True, 'message': msg, 'trash': where})
     except OSError as e:
         if 'not empty' in str(e).lower() or 'directory not empty' in str(e).lower():
             return jsonify({'error': 'La carpeta no está vacía'}), 400
@@ -1910,19 +1979,17 @@ def delete_files():
     allowed_roots = [CONFIG['FE_PATH'], CONFIG['TS_PATH'], CONFIG['TEMP_PATH']]
     
     for file_path in files:
-        is_allowed = any(file_path.startswith(root) for root in allowed_roots)
-        
-        if not is_allowed:
+        if not isinstance(file_path, str) or not _inside_any(file_path, allowed_roots):
             results.append({'file': file_path, 'status': 'error', 'message': 'Ruta no permitida'})
             continue
         
-        if not os.path.exists(file_path):
+        if not os.path.isfile(file_path):
             results.append({'file': file_path, 'status': 'error', 'message': 'No encontrado'})
             continue
         
         try:
-            os.remove(file_path)
-            results.append({'file': os.path.basename(file_path), 'status': 'ok'})
+            where = _to_trash(file_path)
+            results.append({'file': os.path.basename(file_path), 'status': 'ok', 'trash': where})
             success_count += 1
         except Exception as e:
             results.append({'file': os.path.basename(file_path), 'status': 'error', 'message': str(e)})
@@ -3142,6 +3209,25 @@ init_smart(app, {
     "tosec_extensions": scanner.TOSEC_EXTENSIONS,
 })
 
+# =========================
+# NOVEDADES DE ITCH.IO (pestaña "Novedades")
+# =========================
+from novedades_routes import init_news
+init_news(app, {
+    "CONFIG": CONFIG,
+    "settings_path": _settings_path,
+    "get_scanner": lambda: scanner,
+})
+
+# =========================
+# NOVEDADES DE VTRD.IN (pestaña "VTRD")
+# =========================
+from vtrd_routes import init_vtrd
+init_vtrd(app, {
+    "CONFIG": CONFIG,
+    "settings_path": _settings_path,
+})
+
 
 def _auto_open_browser(port: int, debug: bool) -> None:
     """Abre el navegador automáticamente (por defecto) para que parezca una app.
@@ -3166,10 +3252,10 @@ if __name__ == '__main__':
     port = int(os.getenv("ZX_PORT", "5000"))
 
     # Debug: en .exe mejor OFF (evita reloader/doble proceso). Se puede forzar con ZX_DEBUG=1.
-    if os.getenv("ZX_DEBUG") is not None:
-        debug = os.getenv("ZX_DEBUG", "0").strip().lower() in ("1", "true", "yes", "y", "on")
-    else:
-        debug = False if getattr(sys, "frozen", False) else True
+    # Depuración APAGADA salvo que se pida con ZX_DEBUG=1 (su consola permite ejecutar código).
+    debug = os.getenv("ZX_DEBUG", "0").strip().lower() in ("1", "true", "yes", "y", "on")
+    # Solo accesible desde este PC. Para abrirlo desde otro aparato de casa: ZX_HOST=0.0.0.0
+    host = os.getenv("ZX_HOST", "127.0.0.1").strip() or "127.0.0.1"
 
     print("=" * 60)
     print("🎮 ZX SPECTRUM TOSEC ORGANIZER")
@@ -3184,4 +3270,4 @@ if __name__ == '__main__':
     print("=" * 60)
 
     _auto_open_browser(port, debug)
-    app.run(debug=debug, host='0.0.0.0', port=port)
+    app.run(debug=debug, host=host, port=port)

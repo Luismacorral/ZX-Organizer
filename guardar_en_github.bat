@@ -2,6 +2,9 @@
 setlocal
 chcp 65001 >nul
 cd /d "%~dp0"
+rem Que Git nunca abra su visor de texto (se comia las teclas del mensaje y no guardaba nada)
+set "GIT_PAGER=cat"
+set "PAGER=cat"
 echo.
 echo  === Guardar ZX Organizer en GitHub ===
 echo.
@@ -31,7 +34,7 @@ git add -A
 git diff --cached --quiet
 if not errorlevel 1 goto sincambios
 echo Cambios que se van a guardar:
-git diff --cached --stat
+git --no-pager diff --cached --stat
 echo.
 set "MSG="
 set /p "MSG=Describe brevemente el cambio (o pulsa Enter): "

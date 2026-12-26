@@ -43,3 +43,9 @@ backend/.venv/
 # ----------------------------------------
 boot.rom
 test_ts/
+
+# Registros de movimientos hechos por Claude (no se suben)
+registros/
+
+# Scripts y copias antiguas apartadas (no forman parte de la herramienta)
+_archivo/

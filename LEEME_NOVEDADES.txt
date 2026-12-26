@@ -1,0 +1,70 @@
+NOVEDADES DE ITCH.IO - puesta en marcha
+========================================
+
+1. Reinicia ZX Organizer (cierra la ventana negra y abre run_backend.bat) y recarga con Ctrl+F5.
+   Aparece la pestaña "Novedades".
+
+2. Pulsa "Configuración" y rellena:
+   - Fuentes: una por línea. Ya viene https://itch.io/games/newest/tag-zx-spectrum.xml
+     * Cualquier listado de itch.io + ".xml" sirve (etiqueta, autor, búsqueda...).
+     * Una web que enlace a itch.io:  https://web.com/novedades | seguir: /2026/
+     * Un blog (Blogger, WordPress): basta la portada, se lee su feed.
+     * Una web con descargas directas (sin itch.io), por ejemplo:
+         https://outsoftware.it/games/#sinclair-zx-spectrum-128k | directo | editor: Outsoftware | idiomas: IT,EN
+         https://wingsoverscotland.com/gaming/repairshop.html | directo | mod: Stuart Campbell & Claude AI
+       "mod:" busca en tu colección el año y el editor del juego original y añade [Autor'26][MOD].
+   - Clave API de itch.io: itch.io > Settings > API keys > Generate new API key. Pulsa Probar.
+   - Telegram (en el móvil o en Telegram Desktop):
+       a) Busca @BotFather (el de la marca azul), pulsa Iniciar y escribe /newbot
+       b) Te pide un nombre (p. ej. ZX Novedades) y un usuario que acabe en "bot" (p. ej. zxnovedades_luis_bot)
+       c) Te contesta con un token del estilo 123456789:AAH...  Cópialo y pégalo en "Token del bot".
+       d) Pulsa el enlace t.me/... que te da BotFather para abrir TU bot, pulsa Iniciar y escríbele "hola".
+       e) En ZX Organizer pulsa "Detectar" (rellena el chat) y luego "Probar": te llegará un mensaje.
+   - Claude (opcional): clave de https://console.anthropic.com > API Keys. Pulsa Probar.
+   - "Tengo la colección al día hasta": el último día que ya tienes revisado (p. ej. ayer).
+     Todo lo publicado o actualizado hasta ese día se apunta como conocido y NO se descarga.
+   - Muro de itch.io (para versiones nuevas de juegos y autores que sigues):
+       a) En el navegador, entra en itch.io con tu usuario.
+       b) F12 > Aplicación (Chrome/Edge) o Almacenamiento (Firefox) > Cookies > https://itch.io
+       c) Copia el valor de la cookie llamada "itchio" y pégalo. Pulsa Probar.
+       Si un día da error de "cookie caducada", repite estos pasos.
+   Pulsa Guardar.
+
+3. Pulsa "Simular" para ver qué encontraría sin descargar nada.
+   Luego "Buscar novedades ahora".
+   Los archivos quedan en TEMP con su nombre TOSEC (los manuales y carátulas en TEMP\_EXTRAS).
+   Muévelos como siempre con la Copia rápida.
+
+4. Para que se haga solo cada 6 horas: ejecuta instalar_tarea_novedades.bat una vez.
+   Para hacerlo a mano sin abrir la aplicación: buscar_novedades.bat
+   Registros de cada vuelta: carpeta registros\NOVEDADES_*.txt
+
+Qué NO hace: no compra nada ni descarga juegos de pago; no mueve nada fuera de TEMP.
+Los originales descargados se guardan en %APPDATA%\ZXOrganizer\novedades_descargas.
+
+
+=====================================================================
+ VTRD (vtrd.in) - pestaña "VTRD"
+=====================================================================
+Vigila el catálogo de vtrd.in (juegos TR-DOS) para la colección FE:
+  04 COLECCIONES DISCO\VTRD\{GAMES,RUSSIAN,DEMOS,TRANSLATED}\{123,A..Z}
+
+- "Buscar novedades ahora" lee el catálogo entero (unas 30 páginas) y lo
+  compara con el de la vez anterior:
+    NUEVO          -> release que no estaba
+    VERSIÓN NUEVA  -> mismo zip con otros sectores u otro ID de release
+- Lo nuevo se descarga, se descomprime, se nombra en TOSEC (el formato del
+  11-12-2026) y se deja en TEMP\VTRD\<CARPETA>\<LETRA>\.
+- En la pestaña, cada uno tiene:
+    "Pasar a la colección"  -> lo mueve a su letra en VTRD
+    "Sustituir la anterior" -> (versiones nuevas) aparta la versión vieja a
+                               TEMP\VTRD\_SUSTITUIDOS (no se borra nada)
+    "Descartar"             -> lo quita de TEMP y no se vuelve a bajar
+  y se puede corregir el nombre antes de pasarlo.
+- La PRIMERA revisión toma como "ya los tengo" las URLs de
+  VTRD\_vtrd_tools (rename_plan.csv, faltan.csv y descargados.txt).
+  Prueba antes con "Simular": no descarga ni guarda nada.
+- La tarea programada de novedades también revisa VTRD, como mucho una vez
+  cada 24 h (se cambia en ⚙ Configuración). Avisa por el mismo Telegram.
+- Lo pasado a la colección queda apuntado en registros\VTRD_pasados_a_coleccion.txt
+  y cada revisión en registros\VTRD_revision_*.txt

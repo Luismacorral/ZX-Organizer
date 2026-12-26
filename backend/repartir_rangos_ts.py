@@ -12,6 +12,9 @@ Opciones:
     --tipo TAPs          solo ese tipo (por defecto: los que tengan rangos y se pasen del máximo)
     --max 255            máximo de archivos que admite una carpeta en TS (255)
     --rangos 4           número de rangos (si no se indica, el mínimo que quepa en --max)
+    --cortes 123-C,D-F,G-L,M-P,Q-S,T-Z   rangos exactos (iguales en todas las carpetas)
+    --coleccion FE       la colección FE (rangos directamente en la carpeta del año)
+    --extra RUTA         otra copia de la colección (p. ej. el disco externo)
 
 Los cortes se hacen siempre en letras completas (123-D, E-K, L-R...), que es como
 la aplicación decide el rango de cada juego en 01 AÑOS de TS, así que en cuanto
@@ -125,6 +128,12 @@ def main():
     ap.add_argument("--max", type=int, default=255)
     ap.add_argument("--rangos", type=int, default=None)
     ap.add_argument("--aplicar", action="store_true")
+    ap.add_argument("--cortes", default=None,
+                    help='rangos exactos, p. ej. "123-C,D-F,G-L,M-P,Q-S,T-Z" (iguales en todas las carpetas)')
+    ap.add_argument("--coleccion", default="TS", choices=["TS", "FE"],
+                    help="colección (TS por defecto; FE para sus años en 01 AÑOS)")
+    ap.add_argument("--extra", action="append", default=[],
+                    help="otra copia de la colección donde aplicar lo mismo (p. ej. H:\\Spectrum\\ZX_v41.11_FE)")
     args = ap.parse_args()
     if not args.carpeta and not args.anio:
         args.anio = 2026
@@ -135,7 +144,12 @@ def main():
     with contextlib.redirect_stdout(io.StringIO()):
         import app  # noqa: E402  (usa exactamente las mismas rutas que la aplicación)
     sc = app.scanner
-    targets = app._mirror_targets("TOSEC", "TS")
+    targets = app._mirror_targets("TOSEC", args.coleccion)
+    for i, x in enumerate(args.extra, 1):
+        if os.path.isdir(x):
+            targets.append({"label": f"EXTRA{i}", "base_path": x})
+        else:
+            print(f"(no se encuentra {x}: se omite)")
     local = next((t for t in targets if t["label"] == "LOCAL"), targets[0])
     LB = local["base_path"]
 
@@ -147,10 +161,14 @@ def main():
         if not os.path.isdir(os.path.join(LB, rel_year)):
             print(f"No existe la carpeta: {os.path.join(LB, rel_year)}")
             return 1
-        tipos = [args.tipo] if args.tipo else sorted(
-            d for d in os.listdir(os.path.join(LB, rel_year)) if os.path.isdir(os.path.join(LB, rel_year, d)))
-        for tp in tipos:
-            units.append((os.path.join(rel_year, tp), f"{args.anio}/{tp}"))
+        if args.coleccion == "FE":
+            # en FE los rangos están directamente en la carpeta del año (y _DISCOS, _READY64 aparte)
+            units.append((rel_year, str(args.anio)))
+        else:
+            tipos = [args.tipo] if args.tipo else sorted(
+                d for d in os.listdir(os.path.join(LB, rel_year)) if os.path.isdir(os.path.join(LB, rel_year, d)))
+            for tp in tipos:
+                units.append((os.path.join(rel_year, tp), f"{args.anio}/{tp}"))
     for c in args.carpeta:
         rel = os.path.join(*c.replace("\\", "/").strip("/").split("/"))
         if not os.path.isdir(os.path.join(LB, rel)):
@@ -158,7 +176,7 @@ def main():
             continue
         units.append((rel, c.replace("\\", "/").strip("/")))
 
-    print(f"\nColección TS: {LB}")
+    print(f"\nColección {args.coleccion}: {LB}")
     print(f"Destinos: {', '.join(t['label'] + ' = ' + t['base_path'] for t in targets)}")
     print(f"Máximo de archivos por carpeta: {args.max}" + (f" · rangos: {args.rangos}" if args.rangos else "") + "\n")
 
@@ -180,18 +198,35 @@ def main():
                 counts[b] = counts.get(b, 0) + 1
         over = max(current.values()) > args.max
         print(f"== {label}: ahora {', '.join(f'{k} ({v})' for k, v in sorted(current.items()))}")
+        if args.cortes:
+            fixed = []
+            for part in args.cortes.split(","):
+                a, b = [x.strip().upper() for x in part.split("-", 1)]
+                if a not in BUCKETS or b not in BUCKETS:
+                    print(f"   rango no válido: {part}")
+                    return 1
+                ia, ib = BUCKETS.index(a), BUCKETS.index(b)
+                fixed.append((a, b, sum(counts.get(x, 0) for x in BUCKETS[ia:ib + 1])))
+            covered = [x for a, b, _n in fixed for x in BUCKETS[BUCKETS.index(a):BUCKETS.index(b) + 1]]
+            if sorted(covered, key=BUCKETS.index) != BUCKETS or len(covered) != len(BUCKETS):
+                print("   los rangos de --cortes tienen que cubrir de 123 a Z sin huecos ni repeticiones")
+                return 1
+            if sorted(o for o in olds if o != LOOSE) == sorted(f"{a}-{b}" for a, b, _n in fixed):
+                print("   ya tiene esos rangos: no se toca.\n")
+                continue
+            over = explicit = True
         if not over and not explicit:
             print("   ninguna carpeta pasa del máximo: no se toca.\n")
             continue
         if not over and explicit and not args.rangos:
             print("   no pasa del máximo: no se toca.\n")
             continue
-        ranges, total = plan_ranges(counts, args.max, args.rangos)
+        ranges, total = (fixed, sum(counts.values())) if args.cortes else plan_ranges(counts, args.max, args.rangos)
         if not ranges:
             print("   no se puede repartir con ese máximo.\n")
             continue
         real_olds = [o for o in olds if o != LOOSE]
-        bracketed = all(o.startswith("[") for o in real_olds) if real_olds else True
+        bracketed = all(o.startswith("[") for o in real_olds) if real_olds else False  # sin corchetes, como el resto de la colección
         new = [(range_name(a, b, bracketed), a, b, n) for a, b, n in ranges]
         print("   reparto propuesto: " + ", ".join(f"{nm} ({n})" for nm, _a, _b, n in new))
         big = [(nm, n) for nm, _a, _b, n in new if n > args.max]
@@ -213,7 +248,7 @@ def main():
         print("SIMULACIÓN: no se ha movido nada. Para hacerlo de verdad, añade --aplicar.")
         return 0
 
-    log_lines = [f"# Reparto de rangos TS - {datetime.now():%Y-%m-%d %H:%M:%S}"]
+    log_lines = [f"# Reparto de rangos {args.coleccion} - {datetime.now():%Y-%m-%d %H:%M:%S}"]
     errors = 0
     for t in targets:
         for rel, label, new in plans:
@@ -284,7 +319,9 @@ def main():
         pass
 
     temp = app.CONFIG.get("TEMP_PATH") or HERE
-    log_path = os.path.join(temp, f"REPARTO_RANGOS_TS_{datetime.now():%Y-%m-%d_%H-%M}.txt")
+    logdir = os.path.join(os.path.dirname(HERE), "registros")
+    os.makedirs(logdir, exist_ok=True)
+    log_path = os.path.join(logdir, f"REPARTO_RANGOS_{args.coleccion}_{datetime.now():%Y-%m-%d_%H-%M}.txt")
     try:
         with open(log_path, "w", encoding="utf-8") as f:
             f.write("\n".join(log_lines) + "\n")

@@ -42,7 +42,7 @@
         const { useState, useEffect, useRef } = React;
         const API_BASE = 'http://localhost:5000/api';
 
-        const EMULABLE_EXT = ['.tap', '.tzx', '.z80', '.sna', '.dsk', '.trd', '.scl'];
+        const EMULABLE_EXT = ['.tap', '.tzx', '.z80', '.sna', '.dsk', '.trd', '.scl', '.mgt'];
         const OPENABLE_EXT = ['.pdf', '.jpg', '.jpeg', '.png', '.gif', '.bmp', '.txt', '.doc', '.docx'];
 
         const Icon = ({ name, className = "w-5 h-5" }) => {
@@ -112,6 +112,9 @@
         function QuickTab() {
             const [st, setSt] = useState(null);
             const [src, setSrc] = useState('TEMP');
+            const [srcPath, setSrcPath] = useState('');       // carpeta elegida cuando src === 'PATH'
+            const [pathInput, setPathInput] = useState('');
+            const [browse, setBrowse] = useState(null);       // sitios y unidades para empezar a navegar
             const [files, setFiles] = useState([]);
             const [fileFilter, setFileFilter] = useState('');
             const [checked, setChecked] = useState({});
@@ -124,7 +127,7 @@
             const [subCache, setSubCache] = useState({});
             const [editDir, setEditDir] = useState({});
             const [assign, setAssign] = useState({});
-            const [prefs, setPrefs] = useState({ favorites: [], recents: [] });
+            const [prefs, setPrefs] = useState({ favorites: [], recents: [], paths: [] });
             const [plan, setPlan] = useState(null);
             const [planSel, setPlanSel] = useState({});
             const [planDirs, setPlanDirs] = useState({});
@@ -141,13 +144,52 @@
             const loadStatus = async () => {
                 try { const r = await fetch(`${API_BASE}/smart/status`); setSt(await r.json()); } catch (e) { setErr(e.message); }
             };
-            const loadFiles = async (s = src) => {
+            const loadFiles = async (s = src, path = srcPath) => {
                 try {
-                    const r = await fetch(`${API_BASE}/quick/files?src=${s}`); const d = await r.json();
+                    if (s === 'PATH' && !path) { setFiles([]); return; }
+                    const q = s === 'PATH' ? `src=PATH&path=${encodeURIComponent(path)}` : `src=${s}`;
+                    const r = await fetch(`${API_BASE}/quick/files?${q}`); const d = await r.json();
                     const list = Array.isArray(d.files) ? d.files : [];
+                    if (!d.success && d.error) setErr(d.error); else setErr(null);
                     setFiles(list);
-                    if (!d.success && d.error) setErr(d.error);
+                    return d.success;
                 } catch (e) { setErr(e.message); }
+            };
+            // ---------- origen: TEMP, CONV u otra carpeta ----------
+            const pendingLost = () => Object.values(assign).some(x => (x || []).length) &&
+                !window.confirm('Hay archivos con destino asignado que aún no has copiado. Si cambias de carpeta se pierden esas asignaciones. ¿Seguir?');
+            const chooseSrc = (s) => {
+                if (s === src && s !== 'PATH') return;
+                if (pendingLost()) return;
+                setChecked({}); setAssign({}); setLastClicked(null); setFileFilter('');
+                if (s === 'PATH') {
+                    if (!browse) fetch(`${API_BASE}/quick/browse`).then(r => r.json()).then(d => setBrowse(d)).catch(() => { });
+                    setPathInput(srcPath); setSrc('PATH'); loadFiles('PATH', srcPath);
+                } else { setSrc(s); loadFiles(s); }
+            };
+            const goPath = async (p) => {
+                p = (p || '').trim().replace(/^"|"$/g, '');
+                if (p === srcPath && src === 'PATH') { loadFiles('PATH', p); return; }
+                if (pendingLost()) return;
+                setChecked({}); setAssign({}); setLastClicked(null); setFileFilter('');
+                setPathInput(p);
+                if (!p) { setFiles([]); setSrcPath(''); return; }
+                const ok = await loadFiles('PATH', p);
+                if (ok) {
+                    setSrcPath(p);
+                    const paths = [p, ...((prefs.paths || []).filter(x => x.toLowerCase() !== p.toLowerCase()))].slice(0, 15);
+                    savePrefs({ ...prefs, paths });
+                }
+            };
+            const joinPath = (a, b) => (/[\\/]$/.test(a) ? a + b : a + (a.includes('/') && !a.includes('\\') ? '/' : '\\') + b);
+            const parentPath = (p) => {
+                const t = (p || '').replace(/[\\/]+$/, '');
+                const i = Math.max(t.lastIndexOf('\\'), t.lastIndexOf('/'));
+                if (i < 0) return '';
+                const par = t.slice(0, i);
+                if (/^[A-Za-z]:$/.test(par)) return par + '\\';
+                if (/^[\\/]*$/.test(par)) return t.startsWith('\\\\') ? '' : '/';
+                return par;
             };
             const loadFolders = async () => {
                 try {
@@ -158,7 +200,7 @@
                 } catch (e) { setErr(e.message); }
             };
             const loadPrefs = async () => {
-                try { const r = await fetch(`${API_BASE}/quick/prefs`); const d = await r.json(); setPrefs({ favorites: d.favorites || [], recents: d.recents || [] }); } catch (e) { }
+                try { const r = await fetch(`${API_BASE}/quick/prefs`); const d = await r.json(); setPrefs({ favorites: d.favorites || [], recents: d.recents || [], paths: d.paths || [] }); } catch (e) { }
             };
             const savePrefs = (p) => {
                 setPrefs(p);
@@ -284,7 +326,7 @@
                 setBusy(true); setErr(null); setReport(null);
                 try {
                     const assignments = assignedFiles.map(f => ({ filename: f.name, dests: assign[f.name] }));
-                    const r = await fetch(`${API_BASE}/quick/plan`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ src, assignments }) });
+                    const r = await fetch(`${API_BASE}/quick/plan`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ src, path: srcPath, assignments }) });
                     const d = await r.json();
                     if (!d.success) { setErr(d.error || 'Error preparando la copia'); return; }
                     const rows = Array.isArray(d.rows) ? d.rows : [];
@@ -309,7 +351,7 @@
                 if (!actions.length) return;
                 setBusy(true); setErr(null);
                 try {
-                    const r = await fetch(`${API_BASE}/smart/execute`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ src, actions }) });
+                    const r = await fetch(`${API_BASE}/smart/execute`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ src, path: srcPath, actions }) });
                     const d = await r.json();
                     const done = new Set(actions.map(a => a.filename));
                     const na = { ...assign }; done.forEach(n => { delete na[n]; });
@@ -429,10 +471,31 @@
                         {/* ---------- ARCHIVOS ---------- */}
                         <div className="w-5/12 flex flex-col bg-gray-800/30 rounded border border-blue-500/30 min-h-0">
                             <div className="p-2 border-b border-blue-500/30 flex items-center gap-1 shrink-0">
-                                {['TEMP', 'CONV'].map(s => <button key={s} onClick={() => { setSrc(s); setChecked({}); setAssign({}); loadFiles(s); }} className={`px-2 py-0.5 rounded text-xs font-bold ${src === s ? 'bg-blue-600' : 'bg-gray-700'}`}>{s}</button>)}
+                                {['TEMP', 'CONV'].map(s => <button key={s} onClick={() => chooseSrc(s)} className={`px-2 py-0.5 rounded text-xs font-bold ${src === s ? 'bg-blue-600' : 'bg-gray-700'}`}>{s}</button>)}
+                                <button onClick={() => chooseSrc('PATH')} title="Elegir archivos de cualquier otra carpeta" className={`px-2 py-0.5 rounded text-xs font-bold ${src === 'PATH' ? 'bg-blue-600' : 'bg-gray-700'}`}>📂 Otra carpeta</button>
                                 <button onClick={() => loadFiles()} className="px-2 py-0.5 bg-gray-700 rounded text-xs" title="Refrescar">↻</button>
                                 <input value={fileFilter} onChange={(e) => setFileFilter(e.target.value)} placeholder="Filtrar archivos..." className="flex-1 min-w-0 px-2 py-0.5 bg-gray-900 border border-gray-700 rounded text-xs" />
                             </div>
+                            {src === 'PATH' && (
+                                <div className="p-2 border-b border-blue-500/30 text-xs space-y-1 shrink-0">
+                                    <div className="flex items-center gap-1">
+                                        <button onClick={() => goPath(parentPath(srcPath))} disabled={!srcPath} className="px-2 py-0.5 bg-gray-700 hover:bg-gray-600 rounded" title="Subir a la carpeta superior">↑</button>
+                                        <input value={pathInput} onChange={(e) => setPathInput(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') goPath(pathInput); }}
+                                            placeholder={"Escribe o pega una ruta (C:\\..., \\\\Nasflk01\\...) y pulsa Enter"} className="flex-1 min-w-0 px-2 py-0.5 bg-gray-900 border border-gray-700 rounded" />
+                                        <button onClick={() => goPath(pathInput)} className="px-2 py-0.5 bg-blue-700 hover:bg-blue-600 rounded">Ir</button>
+                                    </div>
+                                    <div className="flex flex-wrap gap-1 items-center">
+                                        {((browse && browse.places) || []).map(pl => <button key={pl.path} onClick={() => goPath(pl.path)} title={pl.path} className="px-1.5 py-0.5 bg-gray-700 hover:bg-gray-600 rounded">{pl.label}</button>)}
+                                        {((browse && browse.drives) || []).map(dv => <button key={dv} onClick={() => goPath(dv)} className="px-1.5 py-0.5 bg-gray-800 hover:bg-gray-600 rounded text-gray-300">{dv}</button>)}
+                                        {(prefs.paths || []).length > 0 && (
+                                            <select value="" onChange={(e) => e.target.value && goPath(e.target.value)} className="px-1 py-0.5 bg-gray-900 border border-gray-700 rounded max-w-[200px]">
+                                                <option value="">Recientes...</option>
+                                                {(prefs.paths || []).map(pp => <option key={pp} value={pp}>{pp}</option>)}
+                                            </select>
+                                        )}
+                                    </div>
+                                </div>
+                            )}
                             <div className="px-2 py-1 border-b border-gray-700 flex items-center gap-1 text-xs shrink-0">
                                 <span className="text-gray-400">{checkedNames.length}/{files.length} marcados</span>
                                 <div className="flex-1" />
@@ -441,17 +504,18 @@
                                 <button onClick={() => checkAll('none')} className="px-1.5 py-0.5 bg-gray-700 hover:bg-gray-600 rounded">Ninguno</button>
                             </div>
                             <div className="flex-1 overflow-y-auto p-1 space-y-0.5 select-none">
-                                {visibleFiles.length === 0 && <div className="text-center text-gray-500 text-xs py-6">No hay archivos ni carpetas en {src}</div>}
+                                {visibleFiles.length === 0 && <div className="text-center text-gray-500 text-xs py-6">{src === 'PATH' ? (srcPath ? 'No hay archivos de Spectrum ni carpetas aquí' : 'Elige una carpeta arriba: un sitio habitual, una unidad o escribe la ruta') : `No hay archivos ni carpetas en ${src}`}</div>}
                                 {visibleFiles.map((f, i) => {
                                     const ds = assign[f.name] || [];
                                     const on = !!checked[f.name];
                                     return (
-                                        <div key={f.name} onClick={(e) => clickFile(e, f.name, i)} className={`px-1.5 py-1 rounded text-xs cursor-pointer border ${on ? 'bg-blue-600/30 border-blue-500' : 'border-transparent hover:bg-gray-700/50'}`}>
+                                        <div key={f.name} onClick={(e) => clickFile(e, f.name, i)} onDoubleClick={() => { if (src === 'PATH' && f.type === 'folder') goPath(joinPath(srcPath, f.name)); }} className={`px-1.5 py-1 rounded text-xs cursor-pointer border ${on ? 'bg-blue-600/30 border-blue-500' : 'border-transparent hover:bg-gray-700/50'}`}>
                                             <div className="flex items-center gap-2">
                                                 <input type="checkbox" readOnly checked={on} className="pointer-events-none" />
                                                 {f.type === 'folder' && <Icon name="folder" className="w-4 h-4 text-yellow-400 shrink-0" />}
                                                 <span className={`flex-1 break-all ${f.type === 'folder' ? 'text-yellow-200 font-medium' : 'text-gray-200'}`}>{f.name}</span>
-                                                {f.type === 'folder' && <span className="text-[10px] text-gray-400 shrink-0">{f.files} archivos</span>}
+                                                {f.type === 'folder' && f.files !== null && f.files !== undefined && <span className="text-[10px] text-gray-400 shrink-0">{f.files} {f.shallow ? 'elementos' : 'archivos'}</span>}
+                                                {f.type === 'folder' && src === 'PATH' && <button onClick={(e) => { e.stopPropagation(); goPath(joinPath(srcPath, f.name)); }} className="px-1.5 py-0.5 bg-gray-700 hover:bg-gray-600 rounded text-[10px] shrink-0" title="Entrar en la carpeta">abrir ›</button>}
                                             </div>
                                             {ds.length > 0 && (
                                                 <div className="flex flex-wrap gap-1 mt-1 ml-5" onClick={(e) => e.stopPropagation()}>
@@ -462,7 +526,7 @@
                                     );
                                 })}
                             </div>
-                            <div className="p-2 border-t border-gray-700 text-[11px] text-gray-500 shrink-0">Clic marca/desmarca · Mayús+clic marca un bloque</div>
+                            <div className="p-2 border-t border-gray-700 text-[11px] text-gray-500 shrink-0">Clic marca/desmarca · Mayús+clic marca un bloque{src === 'PATH' ? ' · Doble clic o "abrir ›" entra en una carpeta (marcarla la copia entera)' : ''}</div>
                         </div>
 
                         {/* ---------- DESTINOS ---------- */}
@@ -496,7 +560,7 @@
                                                 <span className="text-gray-500"> ({it.n || 0})</span>
                                                 {searchColl === 'FE' && (
                                                     it.ts
-                                                        ? <span className="block text-[11px] text-cyan-400/80 truncate">+ TS: {it.ts}{it.k === 'parecida' ? '  (nombre parecido)' : ''}</span>
+                                                        ? <span className="block text-[11px] text-cyan-400/80 truncate">+ TS: {it.ts}{it.k === 'parecida' ? '  (nombre parecido)' : it.k === 'nueva' ? '  (se creará)' : ''}</span>
                                                         : <span className="block text-[11px] text-yellow-500">sin carpeta equivalente en TS: solo FE (búscala en TS si la quieres)</span>
                                                 )}
                                             </span>
@@ -558,6 +622,1043 @@
                                 <button onClick={review} disabled={busy || !assignedFiles.length} className={`px-4 py-1.5 rounded font-bold text-sm ${!assignedFiles.length ? 'bg-gray-600' : 'bg-green-600 hover:bg-green-500'}`}>{busy ? '...' : 'Revisar y copiar →'}</button>
                             </div>
                         </div>
+                    </div>
+                </div>
+            );
+        }
+
+        // =====================================================================
+        // Pestaña "Buscador": busca en toda la colección por autor, año,
+        // etiquetas... marca los archivos y elige (o crea) uno o varios
+        // destinos. Copia a FE y TS en local + NAS + pendrive.
+        // =====================================================================
+        const FINDER_VERSION = 'buscador-v1';
+        const FINDER_FORMATS = ['tap', 'tzx', 'z80', 'sna', 'dsk', 'trd', 'scl', 'mgt', 'pzx', 'szx', 'rom'];
+        const authorToFolder = (a) => {
+            let s = (a || '').trim();
+            const m = s.match(/^([^,]+),\s*(.+)$/);           // "Rudge, Matt" -> "Matt Rudge"
+            if (m && !/^(the|el|la|los|las)$/i.test(m[2].trim())) s = `${m[2].trim()} ${m[1].trim()}`;
+            else if (m) s = `${m[1].trim()}`;                 // "Mojon Twins, The" -> "Mojon Twins"
+            return s.toUpperCase().replace(/[\\/:*?"<>|]/g, '').trim();
+        };
+
+        class FinderBoundary extends React.Component {
+            constructor(props) { super(props); this.state = { error: null }; }
+            static getDerivedStateFromError(error) { return { error }; }
+            componentDidCatch(error, info) { console.error('[Buscador]', error, info); }
+            render() {
+                if (this.state.error) {
+                    return (
+                        <div className="p-4 bg-red-900/30 border border-red-500 rounded text-sm text-red-300">
+                            <p className="font-bold mb-2">La pestaña Buscador ha fallado al mostrar los datos.</p>
+                            <p className="mb-2 break-all">{String(this.state.error && (this.state.error.stack || this.state.error.message || this.state.error))}</p>
+                            <button onClick={() => this.setState({ error: null })} className="px-3 py-1 bg-gray-700 hover:bg-gray-600 rounded text-xs">Reintentar</button>
+                        </div>
+                    );
+                }
+                return this.props.children;
+            }
+        }
+
+        function FinderTab() {
+            const [st, setSt] = useState(null);
+            const [oldBackend, setOldBackend] = useState(false);
+            const [form, setForm] = useState({ autor: '', titulo: '', anio: '', etiqueta: '', marca: '', texto: '', coleccion: '' });
+            const [formats, setFormats] = useState({});
+            const [authorSugg, setAuthorSugg] = useState([]);
+            const [res, setRes] = useState(null);
+            const [shown, setShown] = useState(300);
+            const [checked, setChecked] = useState({});
+            const [lastClicked, setLastClicked] = useState(null);
+            const [folders, setFolders] = useState(null);
+            const [searchColl, setSearchColl] = useState('FE');
+            const [query, setQuery] = useState('');
+            const [openSub, setOpenSub] = useState({});
+            const [subCache, setSubCache] = useState({});
+            const [newFor, setNewFor] = useState(null);        // carpeta en la que se está creando una subcarpeta
+            const [newName, setNewName] = useState('');
+            const [dests, setDests] = useState([]);
+            const [plan, setPlan] = useState(null);
+            const [planSel, setPlanSel] = useState({});
+            const [planDirs, setPlanDirs] = useState({});
+            const [planRemoveOld, setPlanRemoveOld] = useState({});
+            const [editDir, setEditDir] = useState({});
+            const [report, setReport] = useState(null);
+            const [busy, setBusy] = useState(false);
+            const [err, setErr] = useState(null);
+
+            const loadStatus = async () => {
+                try {
+                    const r = await fetch(`${API_BASE}/finder/status`);
+                    if (!r.ok) throw new Error('old');
+                    const d = await r.json();
+                    setSt(d);
+                } catch (e) { setOldBackend(true); setSt({ status: 'error', error: 'El servidor no tiene el Buscador (reinícialo)' }); }
+            };
+            const loadFolders = async () => {
+                try {
+                    const r = await fetch(`${API_BASE}/quick/folders`);
+                    const d = await r.json();
+                    if (!d.success) return;
+                    const prep = (arr) => (arr || []).map(x => ({ ...x, q: qNorm(x.p), ql: qNorm(lastSeg(x.p)), depth: x.p.split('/').length }));
+                    setFolders({ FE: prep(d.FE), TS: prep(d.TS) });
+                } catch (e) { }
+            };
+            useEffect(() => {
+                loadStatus();
+                fetch(`${API_BASE}/config`).then(r => r.json()).then(c => {
+                    setOldBackend(((c && c.feature_flags) || {}).finder !== FINDER_VERSION);
+                }).catch(() => { });
+            }, []);
+            useEffect(() => {
+                if (!st) return;
+                const busyCat = st.status === 'loading' || st.status === 'building' || st.status === 'empty';
+                const busyIdx = st.folders_status && st.folders_status !== 'ready' && st.folders_status !== 'error';
+                if (busyCat || busyIdx) { const t = setTimeout(loadStatus, 1500); return () => clearTimeout(t); }
+                if (st.folders_status === 'ready' && !folders) loadFolders();
+            }, [st]);
+
+            const catReady = st && st.status === 'ready';
+            const ready = catReady && folders;
+
+            // ---------- autocompletar autor ----------
+            useEffect(() => {
+                const q = form.autor.trim();
+                if (!catReady || q.length < 2) { setAuthorSugg([]); return; }
+                const t = setTimeout(async () => {
+                    try {
+                        const r = await fetch(`${API_BASE}/finder/authors?q=${encodeURIComponent(q)}`);
+                        const d = await r.json();
+                        setAuthorSugg(Array.isArray(d.items) ? d.items : []);
+                    } catch (e) { }
+                }, 250);
+                return () => clearTimeout(t);
+            }, [form.autor, catReady]);
+
+            // ---------- buscar ----------
+            const setF = (k, v) => setForm({ ...form, [k]: v });
+            const doSearch = async () => {
+                setErr(null); setBusy(true);
+                try {
+                    const body = { ...form, formatos: FINDER_FORMATS.filter(f => formats[f]) };
+                    const r = await fetch(`${API_BASE}/finder/search`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+                    const d = await r.json();
+                    if (d.success === false) { setErr(d.error || 'Error buscando'); return; }
+                    setChecked({}); setLastClicked(null); setShown(300);
+                    setRes({ total: d.total || 0, truncated: !!d.truncated, empty: !!d.empty_query, results: Array.isArray(d.results) ? d.results : [] });
+                } catch (e) { setErr(e.message); } finally { setBusy(false); }
+            };
+            const onFormKey = (e) => { if (e.key === 'Enter') { e.preventDefault(); doSearch(); } };
+            const clearForm = () => { setForm({ autor: '', titulo: '', anio: '', etiqueta: '', marca: '', texto: '', coleccion: '' }); setFormats({}); setRes(null); setChecked({}); };
+
+            const results = (res && res.results) || [];
+            const visible = results.slice(0, shown);
+            const checkedNames = results.filter(r => checked[r.name]).map(r => r.name);
+            const clickRow = (e, name, i) => {
+                const c = { ...checked };
+                if (e.shiftKey && lastClicked !== null) {
+                    const a = Math.min(lastClicked, i), b = Math.max(lastClicked, i), val = !checked[name];
+                    for (let k = a; k <= b; k++) if (visible[k]) c[visible[k].name] = val;
+                } else c[name] = !checked[name];
+                setChecked(c); setLastClicked(i);
+            };
+            const checkAll = (on) => { const c = {}; if (on) results.forEach(r => { c[r.name] = true; }); setChecked(c); setLastClicked(null); };
+
+            // nombre propuesto para una carpeta nueva: el autor más repetido entre los marcados
+            const suggestedName = () => {
+                const cnt = {};
+                const src = checkedNames.length ? results.filter(r => checked[r.name]) : results;
+                src.forEach(r => (r.pubs || []).forEach(p => { cnt[p] = (cnt[p] || 0) + 1; }));
+                const best = Object.keys(cnt).sort((a, b) => cnt[b] - cnt[a])[0];
+                return authorToFolder(best || form.autor);
+            };
+
+            // ---------- destinos ----------
+            const addDest = (d) => {
+                const k = destKey(d);
+                if (dests.some(x => destKey(x) === k)) setDests(dests.filter(x => destKey(x) !== k));
+                else setDests([...dests, d]);
+            };
+            const hasDest = (d) => dests.some(x => destKey(x) === destKey(d));
+            const itemToDest = (it, dir) => searchColl === 'FE'
+                ? (dir ? { fe: it.p, ts: it.ts || null, fe_dir: dir } : { fe: it.p, ts: it.ts || null })
+                : (dir ? { fe: null, ts: it.p, ts_dir: dir } : { fe: null, ts: it.p });
+            const toggleSub = async (it) => {
+                const key = `${searchColl}|${it.p}`;
+                const open = !openSub[key];
+                if (open && !subCache[key]) {
+                    try {
+                        const r = await fetch(`${API_BASE}/quick/subdirs?coll=${searchColl}&sem=${encodeURIComponent(it.p)}`);
+                        const d = await r.json();
+                        setSubCache((c) => ({ ...c, [key]: Array.isArray(d.items) ? d.items : [] }));
+                    } catch (e) { setSubCache((c) => ({ ...c, [key]: [] })); }
+                }
+                setOpenSub((o) => ({ ...o, [key]: open }));
+            };
+            const startNew = (it) => { setNewName(suggestedName()); setNewFor(`${searchColl}|${it.p}`); };
+            const confirmNew = (it) => {
+                const name = (newName || '').trim().replace(/[\\/:*?"<>|]/g, '');
+                if (!name) return;
+                const d = searchColl === 'FE'
+                    ? { fe: `${it.p}/${name}`, ts: it.ts ? `${it.ts}/${name}` : null, nueva: true }
+                    : { fe: null, ts: `${it.p}/${name}`, nueva: true };
+                if (!hasDest(d)) setDests([...dests, d]);
+                setNewFor(null); setNewName('');
+            };
+
+            let fres = [];
+            if (folders && query.trim()) {
+                const toks = qNorm(query).split(' ').filter(Boolean);
+                fres = (folders[searchColl] || []).filter(x => toks.every(t => x.q.includes(t)));
+                fres.sort((a, b) => {
+                    const al = toks.every(t => a.ql.includes(t)) ? 0 : 1, bl = toks.every(t => b.ql.includes(t)) ? 0 : 1;
+                    if (al !== bl) return al - bl;
+                    if (a.depth !== b.depth) return a.depth - b.depth;
+                    return (b.n || 0) - (a.n || 0);
+                });
+                fres = fres.slice(0, 60);
+            }
+
+            // ---------- revisar y copiar ----------
+            const rowKey = (r, i) => `${i}|${r.filename}|${r.collection}|${r.sem}`;
+            const review = async () => {
+                setBusy(true); setErr(null); setReport(null);
+                try {
+                    const r = await fetch(`${API_BASE}/finder/plan`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ files: checkedNames, dests }) });
+                    const d = await r.json();
+                    if (!d.success) { setErr(d.error || 'Error preparando la copia'); return; }
+                    const rows = Array.isArray(d.rows) ? d.rows : [];
+                    const s = {}, dd = {}, ro = {};
+                    rows.forEach((row, i) => { const k = rowKey(row, i); s[k] = !row.unchecked && row.status !== 'missing'; dd[k] = row.dir || ''; ro[k] = !!row.replace_checked; });
+                    setPlanSel(s); setPlanDirs(dd); setPlanRemoveOld(ro); setEditDir({});
+                    setPlan({ rows, targets: d.targets || {} });
+                } catch (e) { setErr(e.message); } finally { setBusy(false); }
+            };
+            const runCopy = async () => {
+                const rows = (plan && plan.rows) || [];
+                const actions = [];
+                rows.forEach((row, i) => {
+                    const k = rowKey(row, i);
+                    if (!planSel[k] || row.status === 'missing') return;
+                    const dir = (planDirs[k] || row.dir || '').trim();
+                    if (!dir) return;
+                    if (row.status === 'replace' && planRemoveOld[k]) actions.push({ type: 'replace', collection: row.collection, dir, filename: row.filename, old_name: row.old_name });
+                    else actions.push({ type: 'add', collection: row.collection, dir, filename: row.filename });
+                });
+                if (!actions.length) return;
+                setBusy(true); setErr(null);
+                try {
+                    const r = await fetch(`${API_BASE}/finder/execute`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ actions }) });
+                    const d = await r.json();
+                    setReport(d); setPlan(null);
+                    loadFolders();
+                } catch (e) { setErr(e.message); } finally { setBusy(false); }
+            };
+
+            const collBadge = (c) => <span className={`px-1 rounded text-[10px] font-bold ${c === 'FE' ? 'bg-blue-600' : 'bg-cyan-600'}`}>{c}</span>;
+            const nCopies = checkedNames.length * dests.reduce((a, d) => a + (d.fe ? 1 : 0) + (d.ts ? 1 : 0), 0);
+
+            // ================= VISTA: REVISAR =================
+            if (plan) {
+                const rows = plan.rows || [];
+                const byFile = {};
+                rows.forEach((row, i) => { (byFile[row.filename] = byFile[row.filename] || []).push({ row, i }); });
+                const nCopy = rows.filter((row, i) => planSel[rowKey(row, i)] && row.status !== 'missing').length;
+                const setAllColl = (coll, val) => { const s = { ...planSel }; rows.forEach((row, i) => { if (row.collection === coll && row.status !== 'missing') s[rowKey(row, i)] = val; }); setPlanSel(s); };
+                return (
+                    <div className="h-full flex flex-col overflow-hidden bg-black/30 border border-purple-500/30 rounded p-3">
+                        <div className="flex items-center gap-2 mb-3 shrink-0 flex-wrap">
+                            <h2 className="font-bold">Revisar antes de copiar</h2>
+                            <span className="text-xs text-gray-400">Cada copia va a {(plan.targets && plan.targets.FE || ['LOCAL']).join(' + ')}</span>
+                            <div className="flex-1" />
+                            {['FE', 'TS'].map(c => (
+                                <span key={c} className="text-xs flex items-center gap-1">{collBadge(c)}
+                                    <button onClick={() => setAllColl(c, true)} className="px-1.5 bg-gray-700 hover:bg-gray-600 rounded">todos</button>
+                                    <button onClick={() => setAllColl(c, false)} className="px-1.5 bg-gray-700 hover:bg-gray-600 rounded">ninguno</button>
+                                </span>
+                            ))}
+                            <button onClick={() => setPlan(null)} className="px-3 py-1.5 bg-gray-700 hover:bg-gray-600 rounded text-sm">← Volver</button>
+                            <button onClick={runCopy} disabled={busy || !nCopy} className={`px-4 py-1.5 rounded font-bold text-sm ${!nCopy ? 'bg-gray-600' : 'bg-green-600 hover:bg-green-500'}`}>{busy ? 'Copiando...' : `Copiar ahora (${nCopy})`}</button>
+                        </div>
+                        {err && <div className="p-2 mb-2 bg-red-900/30 border border-red-500 rounded text-sm text-red-400 shrink-0">{err}</div>}
+                        <div className="flex-1 overflow-y-auto space-y-2 pr-1">
+                            {Object.keys(byFile).map(fn => (
+                                <div key={fn} className="p-2 rounded bg-gray-800/50 border border-gray-700 text-xs">
+                                    <div className="font-medium text-white mb-1 break-all">{fn}</div>
+                                    {byFile[fn].map(({ row, i }) => {
+                                        const k = rowKey(row, i);
+                                        const cur = planDirs[k] ?? row.dir ?? '';
+                                        const choices = Array.isArray(row.choices) ? row.choices : [];
+                                        const opts = choices.includes(cur) ? choices : [cur, ...choices];
+                                        return (
+                                            <div key={k} className={`flex items-start gap-2 py-0.5 ${row.status === 'missing' ? 'opacity-50' : ''}`}>
+                                                <input type="checkbox" className="mt-1" disabled={row.status === 'missing'} checked={!!planSel[k]} onChange={() => setPlanSel({ ...planSel, [k]: !planSel[k] })} />
+                                                <span className="mt-0.5">{collBadge(row.collection)}</span>
+                                                <span className="flex-1 min-w-0">
+                                                    {row.status === 'overwrite' && <span className="inline-block mb-0.5 px-1.5 rounded bg-orange-700 text-[10px] font-bold">SE SOBRESCRIBE</span>}
+                                                    {row.from_other && <span className="inline-block mb-0.5 ml-1 px-1.5 rounded bg-purple-700 text-[10px] font-bold">SE COPIA EL DE {row.from_other}</span>}
+                                                    {row.status !== 'missing' && ((editDir[k] || opts.length <= 1) ? (
+                                                        <span className="flex gap-1">
+                                                            <input value={cur} onChange={(e) => setPlanDirs({ ...planDirs, [k]: e.target.value })} className="flex-1 min-w-0 px-1 py-0.5 bg-gray-900 border border-gray-700 rounded text-gray-200" />
+                                                            {opts.length > 1 && <button onClick={() => setEditDir({ ...editDir, [k]: false })} className="px-1.5 bg-gray-700 rounded" title="Elegir de la lista">▾</button>}
+                                                        </span>
+                                                    ) : (
+                                                        <span className="flex gap-1">
+                                                            <select value={cur} onChange={(e) => setPlanDirs({ ...planDirs, [k]: e.target.value })} className="flex-1 min-w-0 px-1 py-0.5 bg-gray-900 border border-gray-700 rounded text-gray-200">
+                                                                {opts.map(o => <option key={o} value={o}>{o}</option>)}
+                                                            </select>
+                                                            <button onClick={() => setEditDir({ ...editDir, [k]: true })} className="px-1.5 bg-gray-700 rounded" title="Escribir otra ruta">✎</button>
+                                                        </span>
+                                                    ))}
+                                                    {row.status === 'replace' && (
+                                                        <label className="flex items-center gap-1 mt-0.5 text-orange-300 cursor-pointer">
+                                                            <input type="checkbox" checked={!!planRemoveOld[k]} onChange={() => setPlanRemoveOld({ ...planRemoveOld, [k]: !planRemoveOld[k] })} />
+                                                            quitar la versión anterior: {row.old_name}
+                                                        </label>
+                                                    )}
+                                                    {(row.warnings || []).map((w, n) => <span key={n} className="block text-yellow-400">⚠ {w}</span>)}
+                                                </span>
+                                            </div>
+                                        );
+                                    })}
+                                </div>
+                            ))}
+                        </div>
+                    </div>
+                );
+            }
+
+            // ================= VISTA: BUSCAR =================
+            const inp = (k, ph, w) => (
+                <input value={form[k]} onChange={(e) => setF(k, e.target.value)} onKeyDown={onFormKey} placeholder={ph} disabled={!catReady}
+                    list={k === 'autor' ? 'finder-authors' : undefined}
+                    className={`${w} px-2 py-1 bg-gray-900 border border-gray-600 rounded text-sm`} />
+            );
+            return (
+                <div className="h-full flex flex-col overflow-hidden bg-black/30 border border-purple-500/30 rounded p-3">
+                    <div className="flex items-center gap-2 mb-2 shrink-0">
+                        <h2 className="font-bold flex items-center gap-2"><Icon name="search" className="w-4 h-4 text-pink-400" />Buscador</h2>
+                        <span className="text-xs text-gray-400">Busca en toda la colección, marca los archivos y elige o crea los destinos.</span>
+                        <div className="flex-1" />
+                        {st && st.status !== 'ready' && <span className="text-xs text-yellow-300 flex items-center gap-1"><Icon name="loader" className="w-3 h-3" />{st.status === 'error' ? `Error: ${st.error}` : (st.progress || 'Preparando el catálogo...')}</span>}
+                        {catReady && st.stats && <span className="text-xs text-gray-500">{st.stats.total} archivos · FE {st.stats.fe} · TS {st.stats.ts} · catálogo del {st.built_at_text}</span>}
+                        <button onClick={async () => { await fetch(`${API_BASE}/finder/rebuild`, { method: 'POST' }); setSt({ ...(st || {}), status: 'building', progress: 'Releyendo la colección...' }); setTimeout(loadStatus, 800); }}
+                            className="px-2 py-1 bg-gray-700 hover:bg-gray-600 rounded text-xs" title="Vuelve a leer ALFABETO TOSEC (FE) y 00 CARPETAS (TS)">↻ Releer colección</button>
+                    </div>
+                    {oldBackend && (
+                        <div className="p-2 mb-2 bg-yellow-900/40 border border-yellow-500 rounded text-sm text-yellow-200 shrink-0">
+                            El servidor (la ventana negra) sigue con la versión anterior. Ciérralo, vuelve a abrir <b>run_backend.bat</b> y recarga con Ctrl+F5.
+                        </div>
+                    )}
+
+                    {/* ---------- FORMULARIO ---------- */}
+                    <div className="p-2 mb-2 bg-gray-800/40 border border-gray-700 rounded shrink-0 space-y-1.5">
+                        <div className="flex gap-2 flex-wrap">
+                            {inp('autor', 'Autor / editor: quatro games, guardi rock, mojon...', 'flex-[2] min-w-[220px]')}
+                            <datalist id="finder-authors">{authorSugg.map(a => <option key={a.name} value={a.name}>{`${a.n} archivos`}</option>)}</datalist>
+                            {inp('titulo', 'Título', 'flex-1 min-w-[140px]')}
+                            {inp('anio', 'Año: 1985 o 1985-1987', 'w-40')}
+                            {inp('etiqueta', 'Etiqueta: 128K, ES, +3...', 'w-44')}
+                            {inp('marca', 'Marca: CSSCGC, MOD...', 'w-40')}
+                            {inp('texto', 'Cualquier texto', 'flex-1 min-w-[120px]')}
+                        </div>
+                        <div className="flex items-center gap-2 flex-wrap text-xs">
+                            <span className="text-gray-400">Formato:</span>
+                            {FINDER_FORMATS.map(f => (
+                                <label key={f} className={`px-1.5 py-0.5 rounded cursor-pointer ${formats[f] ? 'bg-purple-600' : 'bg-gray-700 hover:bg-gray-600'}`}>
+                                    <input type="checkbox" className="hidden" checked={!!formats[f]} onChange={() => setFormats({ ...formats, [f]: !formats[f] })} />.{f}
+                                </label>
+                            ))}
+                            <span className="text-gray-400 ml-2">Está en:</span>
+                            {[['', 'FE o TS'], ['FE', 'FE'], ['TS', 'TS']].map(([v, l]) => (
+                                <button key={v} onClick={() => setF('coleccion', v)} className={`px-1.5 py-0.5 rounded ${form.coleccion === v ? 'bg-purple-600' : 'bg-gray-700 hover:bg-gray-600'}`}>{l}</button>
+                            ))}
+                            <div className="flex-1" />
+                            <button onClick={clearForm} className="px-2 py-1 bg-gray-700 hover:bg-gray-600 rounded">Limpiar</button>
+                            <button onClick={doSearch} disabled={!catReady || busy} className={`px-4 py-1 rounded font-bold ${catReady ? 'bg-purple-600 hover:bg-purple-500' : 'bg-gray-600'}`}>Buscar</button>
+                        </div>
+                    </div>
+
+                    {err && <div className="p-2 mb-2 bg-red-900/30 border border-red-500 rounded text-sm text-red-400 shrink-0">{err}</div>}
+                    {report && (
+                        <div className="mb-2 p-2 bg-green-900/20 border border-green-700/40 rounded text-xs max-h-40 overflow-y-auto shrink-0">
+                            <div className="flex items-center">
+                                <span className="font-bold text-green-400">Hecho: {report.done_actions} destinos, {report.ok_ops} copias OK{report.err_ops ? `, ${report.err_ops} errores` : ''}{report.log_file ? ` · log: ${report.log_file}` : ''}</span>
+                                <div className="flex-1" /><button onClick={() => setReport(null)} className="text-gray-400 hover:text-white">✕</button>
+                            </div>
+                            {report.backup_dir && <div className="text-gray-400">Versiones anteriores guardadas en: {report.backup_dir}</div>}
+                            {(report.report || []).map((l, i) => <div key={i} className={String(l).startsWith('✗') ? 'text-red-400' : 'text-gray-300'}>{l}</div>)}
+                        </div>
+                    )}
+
+                    <div className="flex-1 flex gap-3 min-h-0">
+                        {/* ---------- RESULTADOS ---------- */}
+                        <div className="w-7/12 flex flex-col bg-gray-800/30 rounded border border-blue-500/30 min-h-0">
+                            <div className="px-2 py-1 border-b border-gray-700 flex items-center gap-1 text-xs shrink-0">
+                                <span className="text-gray-300">{res ? (res.empty ? 'Escribe algo en algún campo' : `${res.total} encontrados${res.truncated ? ` (se muestran ${results.length})` : ''}`) : 'Sin búsqueda'}</span>
+                                <span className="text-gray-500 ml-2">{checkedNames.length} marcados</span>
+                                <div className="flex-1" />
+                                <button onClick={() => checkAll(true)} disabled={!results.length} className="px-1.5 py-0.5 bg-gray-700 hover:bg-gray-600 rounded">Todos</button>
+                                <button onClick={() => checkAll(false)} className="px-1.5 py-0.5 bg-gray-700 hover:bg-gray-600 rounded">Ninguno</button>
+                            </div>
+                            <div className="flex-1 overflow-y-auto p-1 space-y-0.5 select-none">
+                                {res && !res.empty && results.length === 0 && <div className="text-center text-gray-500 text-xs py-6">No hay nada con esos datos.</div>}
+                                {visible.map((r, i) => {
+                                    const on = !!checked[r.name];
+                                    return (
+                                        <div key={r.name} onClick={(e) => clickRow(e, r.name, i)}
+                                            title={`${r.fe_dir ? 'FE: ' + r.fe_dir : 'no está en FE'}\n${r.ts_dir ? 'TS: ' + r.ts_dir : 'no está en TS'}`}
+                                            className={`px-1.5 py-0.5 rounded text-xs cursor-pointer border flex items-center gap-2 ${on ? 'bg-blue-600/30 border-blue-500' : 'border-transparent hover:bg-gray-700/50'}`}>
+                                            <input type="checkbox" readOnly checked={on} className="pointer-events-none" />
+                                            <span className="flex-1 break-all text-gray-200">{r.name}</span>
+                                            <span className={`text-[10px] font-bold ${r.fe ? 'text-blue-400' : 'text-gray-700'}`}>FE</span>
+                                            <span className={`text-[10px] font-bold ${r.ts ? 'text-cyan-400' : 'text-gray-700'}`}>TS</span>
+                                        </div>
+                                    );
+                                })}
+                                {results.length > shown && <button onClick={() => setShown(shown + 500)} className="w-full py-1 text-xs bg-gray-700 hover:bg-gray-600 rounded">Mostrar más ({results.length - shown} más)</button>}
+                            </div>
+                            <div className="p-2 border-t border-gray-700 text-[11px] text-gray-500 shrink-0">Clic marca/desmarca · Mayús+clic marca un bloque · Pasa el ratón por encima para ver dónde está</div>
+                        </div>
+
+                        {/* ---------- DESTINOS ---------- */}
+                        <div className="flex-1 flex flex-col bg-gray-800/30 rounded border border-cyan-500/30 min-h-0">
+                            <div className="p-2 border-b border-cyan-500/30 shrink-0">
+                                <div className="text-xs text-gray-400 mb-1">Destinos elegidos ({dests.length}) — se copian todos los archivos marcados a cada uno:</div>
+                                <div className="flex flex-wrap gap-1 min-h-[24px]">
+                                    {dests.length === 0 && <span className="text-xs text-gray-600">ninguno todavía: búscalos abajo</span>}
+                                    {dests.map(d => (
+                                        <span key={destKey(d)} title={`${d.fe ? 'FE: ' + (d.fe_dir || d.fe) : ''}${d.fe && d.ts ? '\n' : ''}${d.ts ? 'TS: ' + (d.ts_dir || d.ts) : ''}`}
+                                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs ${d.nueva ? 'bg-green-800' : 'bg-gray-700'}`}>
+                                            {d.nueva && <span className="text-[10px] text-green-300">NUEVA</span>}
+                                            <span className="truncate max-w-[260px]">{destLabel(d)}</span>
+                                            <span className="text-[10px] text-gray-400">{destKind(d)}</span>
+                                            <button onClick={() => addDest(d)} className="text-red-400 ml-0.5">✕</button>
+                                        </span>
+                                    ))}
+                                </div>
+                            </div>
+                            <div className="p-2 border-b border-gray-700 flex items-center gap-2 shrink-0">
+                                <input value={query} onChange={(e) => setQuery(e.target.value)} disabled={!ready}
+                                    placeholder={ready ? 'Busca la carpeta destino: autores, selecciones, quatro...' : 'Leyendo carpetas...'}
+                                    className="flex-1 px-3 py-1.5 bg-gray-900 border border-gray-600 rounded text-sm" />
+                                {['FE', 'TS'].map(c => <button key={c} onClick={() => setSearchColl(c)} title={c === 'FE' ? 'Carpeta de FE (añade TS sola)' : 'Solo TS'} className={`px-2 py-1 rounded text-xs font-bold ${searchColl === c ? (c === 'FE' ? 'bg-blue-600' : 'bg-cyan-600') : 'bg-gray-700'}`}>{c}</button>)}
+                            </div>
+                            <div className="flex-1 overflow-y-auto p-1 min-h-0">
+                                {query.trim() && fres.length === 0 && <div className="text-xs text-gray-500 p-3">Ninguna carpeta contiene "{query}".</div>}
+                                {fres.map((it) => {
+                                    const d = itemToDest(it);
+                                    const key = `${searchColl}|${it.p}`;
+                                    const parts = it.p.split('/');
+                                    const subs = openSub[key] ? (subCache[key] || null) : null;
+                                    return (
+                                        <div key={it.p} className="mb-0.5">
+                                            <div onClick={() => addDest(d)} className={`px-2 py-1 rounded text-xs cursor-pointer flex items-start gap-2 hover:bg-gray-700/50 ${hasDest(d) ? 'border-l-4 border-green-500 bg-green-900/20' : ''}`}>
+                                                <span className="flex-1 min-w-0">
+                                                    <span className="text-gray-500">{parts.slice(0, -1).join(' › ')}{parts.length > 1 ? ' › ' : ''}</span>
+                                                    <span className="text-white font-bold">{parts[parts.length - 1]}</span>
+                                                    <span className="text-gray-500"> ({it.n || 0})</span>
+                                                    {searchColl === 'FE' && (it.ts
+                                                        ? <span className="block text-[11px] text-cyan-400/80 truncate">+ TS: {it.ts}{it.k === 'parecida' ? '  (nombre parecido)' : it.k === 'nueva' ? '  (se creará)' : ''}</span>
+                                                        : <span className="block text-[11px] text-yellow-500">sin equivalente en TS: solo FE</span>)}
+                                                </span>
+                                                <button onClick={(e) => { e.stopPropagation(); startNew(it); }} className="shrink-0 px-1.5 py-0.5 rounded bg-green-800 hover:bg-green-700 text-[10px]" title="Crear una carpeta nueva dentro de esta">+ nueva subcarpeta</button>
+                                                {(it.s === undefined || it.s > 0) && (
+                                                    <button onClick={(e) => { e.stopPropagation(); toggleSub(it); }} className="shrink-0 px-1.5 py-0.5 rounded bg-gray-700 hover:bg-gray-600 text-[10px]">
+                                                        {openSub[key] ? '▴' : '▾'} {it.s === undefined ? '' : it.s} subcarpetas
+                                                    </button>
+                                                )}
+                                            </div>
+                                            {newFor === key && (
+                                                <div className="ml-6 my-1 flex items-center gap-1 text-xs">
+                                                    <span className="text-gray-400">Nueva carpeta en {parts[parts.length - 1]}:</span>
+                                                    <input autoFocus value={newName} onChange={(e) => setNewName(e.target.value)}
+                                                        onKeyDown={(e) => { if (e.key === 'Enter') confirmNew(it); if (e.key === 'Escape') setNewFor(null); }}
+                                                        className="flex-1 min-w-0 px-2 py-0.5 bg-gray-900 border border-green-600 rounded" />
+                                                    <button onClick={() => confirmNew(it)} className="px-2 py-0.5 bg-green-700 hover:bg-green-600 rounded">Añadir destino</button>
+                                                    <button onClick={() => setNewFor(null)} className="px-2 py-0.5 bg-gray-700 rounded">✕</button>
+                                                </div>
+                                            )}
+                                            {openSub[key] && (
+                                                <div className="ml-6 mb-1 flex flex-wrap gap-1">
+                                                    {!subs && <span className="text-xs text-gray-500">cargando...</span>}
+                                                    {(subs || []).map(sd => {
+                                                        const dd = itemToDest(it, sd.d);
+                                                        return (
+                                                            <button key={sd.d} onClick={() => addDest(dd)} title={sd.d}
+                                                                className={`px-2 py-0.5 rounded text-xs ${hasDest(dd) ? 'bg-green-700' : 'bg-gray-700 hover:bg-gray-600'}`}>
+                                                                {sd.rel} <span className="text-gray-400">({sd.n})</span>
+                                                            </button>
+                                                        );
+                                                    })}
+                                                </div>
+                                            )}
+                                        </div>
+                                    );
+                                })}
+                                {!query.trim() && (
+                                    <div className="p-2 text-xs text-gray-600 space-y-1">
+                                        <p>1. Busca arriba (por autor, año, etiqueta...) y marca los archivos.</p>
+                                        <p>2. Escribe aquí parte del nombre de la carpeta destino. Clic en ella para añadirla; puedes añadir varias.</p>
+                                        <p>3. ¿No existe? Pulsa <b className="text-green-400">+ nueva subcarpeta</b> en la carpeta madre (p. ej. AUTORES): el nombre se propone a partir del autor. En TS se mete sola en su rango (123-F, G-O, P-Z).</p>
+                                        <p>Al elegir una carpeta de FE se añade sola la de TS. Cada copia va a C:, NAS y pendrive.</p>
+                                    </div>
+                                )}
+                            </div>
+                            <div className="p-2 border-t border-gray-700 flex items-center gap-2 shrink-0">
+                                <span className="text-xs text-gray-400">{checkedNames.length} archivo(s) × {dests.length} destino(s) = {nCopies} copias</span>
+                                {dests.length > 0 && <button onClick={() => setDests([])} className="px-2 py-1 bg-gray-700 hover:bg-gray-600 rounded text-xs">Quitar destinos</button>}
+                                <div className="flex-1" />
+                                <button onClick={review} disabled={busy || !checkedNames.length || !dests.length} className={`px-4 py-1.5 rounded font-bold text-sm ${(!checkedNames.length || !dests.length) ? 'bg-gray-600' : 'bg-green-600 hover:bg-green-500'}`}>{busy ? '...' : 'Revisar y copiar →'}</button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            );
+        }
+
+        // =====================================================================
+        // Pestaña "Novedades": juegos nuevos de itch.io descargados, renombrados
+        // en TOSEC y dejados en TEMP con el destino recomendado.
+        // =====================================================================
+        const NEWS_VERSION = 'novedades-v1';
+
+        class NewsBoundary extends React.Component {
+            constructor(props) { super(props); this.state = { error: null }; }
+            static getDerivedStateFromError(error) { return { error }; }
+            componentDidCatch(error, info) { console.error('[Novedades]', error, info); }
+            render() {
+                if (this.state.error) {
+                    return (
+                        <div className="p-4 bg-red-900/30 border border-red-500 rounded text-sm text-red-300">
+                            <p className="font-bold mb-2">La pestaña Novedades ha fallado al mostrar los datos.</p>
+                            <p className="mb-2 break-all">{String(this.state.error && (this.state.error.stack || this.state.error.message || this.state.error))}</p>
+                            <button onClick={() => this.setState({ error: null })} className="px-3 py-1 bg-gray-700 hover:bg-gray-600 rounded text-xs">Reintentar</button>
+                        </div>
+                    );
+                }
+                return this.props.children;
+            }
+        }
+
+        function NewsTab() {
+            const [st, setSt] = useState(null);
+            const [oldBackend, setOldBackend] = useState(false);
+            const [cfg, setCfg] = useState(null);
+            const [cfgText, setCfgText] = useState({ fuentes: '', reglas: '' });
+            const [showCfg, setShowCfg] = useState(false);
+            const [repId, setRepId] = useState(null);
+            const [rep, setRep] = useState(null);
+            const [names, setNames] = useState({});
+            const [testUrl, setTestUrl] = useState('');
+            const [msg, setMsg] = useState(null);
+            const [busy, setBusy] = useState(false);
+            const [showLog, setShowLog] = useState(false);
+
+            const post = async (url, body) => {
+                const r = await fetch(`${API_BASE}${url}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
+                return r.json();
+            };
+            const loadStatus = async () => {
+                try {
+                    const r = await fetch(`${API_BASE}/news/status`);
+                    if (!r.ok) throw new Error('old');
+                    const d = await r.json();
+                    setSt(d);
+                } catch (e) { setOldBackend(true); }
+            };
+            const loadCfg = async () => {
+                try {
+                    const r = await fetch(`${API_BASE}/news/config`);
+                    const d = await r.json();
+                    if (!d.success) return;
+                    setCfgText({ fuentes: (d.config.fuentes || []).join('\n'), reglas: JSON.stringify(d.config.reglas || [], null, 1) });
+                    setCfg(d.config);
+                } catch (e) { }
+            };
+            const loadReport = async (id) => {
+                if (!id) return;
+                try {
+                    const r = await fetch(`${API_BASE}/news/report?id=${encodeURIComponent(id)}`);
+                    const d = await r.json();
+                    if (!d.success) return;
+                    const nm = {};
+                    (d.report.juegos || []).forEach(j => (j.archivos || []).forEach(f => { if (f.temp) nm[f.temp] = f.temp; }));
+                    setNames(nm);
+                    setRepId(id);
+                    setRep(d.report);
+                } catch (e) { }
+            };
+            useEffect(() => {
+                loadStatus(); loadCfg();
+                fetch(`${API_BASE}/config`).then(r => r.json()).then(c => {
+                    setOldBackend(((c && c.feature_flags) || {}).news !== NEWS_VERSION);
+                }).catch(() => { });
+            }, []);
+            useEffect(() => {
+                if (!st) return;
+                if (!repId && st.informes && st.informes.length) loadReport(st.informes[0].id);
+                if (st.running) { const t = setTimeout(loadStatus, 1500); return () => clearTimeout(t); }
+            }, [st]);
+            const wasRunning = React.useRef(false);
+            useEffect(() => {
+                if (!st) return;
+                if (wasRunning.current && !st.running) {
+                    if (st.informes && st.informes.length) loadReport(st.informes[0].id);
+                    if (st.error) setMsg({ err: true, t: st.error });
+                    else if (st.last && st.last.simulacion) setMsg({ err: false, t: `Simulación: ${st.last.juegos.length} juego(s) con archivos nuevos (no se ha descargado nada)` });
+                    else if (st.last) setMsg({ err: false, t: `Hecho: ${st.last.juegos.length} juego(s). ${st.last.aviso || ''}` });
+                }
+                wasRunning.current = !!st.running;
+            }, [st]);
+
+            const run = async (extra) => {
+                setMsg(null);
+                const d = await post('/news/run', extra || {});
+                if (!d.success) { setMsg({ err: true, t: d.error }); return; }
+                setSt({ ...(st || {}), running: true, progress: 'Empezando...' });
+                setTimeout(loadStatus, 800);
+            };
+            const saveCfg = async () => {
+                let reglas;
+                try { reglas = JSON.parse(cfgText.reglas || '[]'); } catch (e) { setMsg({ err: true, t: 'Las reglas no son un JSON válido: ' + e.message }); return; }
+                const body = { ...cfg, fuentes: cfgText.fuentes.split('\n').map(x => x.trim()).filter(Boolean), reglas };
+                const d = await post('/news/config', body);
+                if (d.success) { setMsg({ err: false, t: 'Configuración guardada' }); loadCfg(); }
+            };
+            const test = async (what) => {
+                setBusy(true); setMsg(null);
+                try {
+                    await saveCfgQuiet();
+                    const d = await post('/news/test', { what });
+                    setMsg({ err: !d.success, t: d.success ? d.msg : d.error });
+                    if (d.chat_id) setCfg((c) => ({ ...c, telegram_chat_id: d.chat_id }));
+                } finally { setBusy(false); }
+            };
+            const saveCfgQuiet = async () => {
+                let reglas = [];
+                try { reglas = JSON.parse(cfgText.reglas || '[]'); } catch (e) { }
+                await post('/news/config', { ...cfg, fuentes: cfgText.fuentes.split('\n').map(x => x.trim()).filter(Boolean), reglas });
+            };
+            const rename = async (oldName) => {
+                const nn = (names[oldName] || '').trim();
+                if (!nn || nn === oldName) return;
+                const d = await post('/news/rename', { old: oldName, new: nn, report: repId });
+                if (!d.success) { setMsg({ err: true, t: d.error }); return; }
+                setMsg({ err: false, t: `Renombrado en TEMP: ${d.new}` });
+                loadReport(repId);
+            };
+            const forget = async (url) => {
+                await post('/news/forget', { url });
+                setMsg({ err: false, t: 'Olvidado: en la próxima revisión se volverá a descargar' });
+            };
+            const setC = (k, v) => setCfg({ ...cfg, [k]: v });
+
+            const estadoTxt = (e) => !e && rep && rep.simulacion ? 'se descargaría (simulación)' : e === 'en_temp' ? 'en TEMP' : e === 'ya_en_temp' ? 'ya estaba en TEMP' : e === 'ya_lo_tienes' ? 'ya lo tienes en la colección' : (e || 'simulado');
+            const juegos = (rep && rep.juegos) || [];
+
+            return (
+                <div className="h-full flex flex-col overflow-hidden bg-black/30 border border-purple-500/30 rounded p-3">
+                    <div className="flex items-center gap-2 mb-2 shrink-0 flex-wrap">
+                        <h2 className="font-bold flex items-center gap-2"><Icon name="inbox" className="w-4 h-4 text-pink-400" />Novedades itch.io</h2>
+                        <span className="text-xs text-gray-400">{st ? `Última revisión: ${st.ultima || 'nunca'} · ${st.vistos || 0} juegos vistos` : ''}</span>
+                        {st && st.destino && <span className="text-xs text-gray-400">· Los archivos van a <b className="text-gray-200">{st.destino}</b></span>}
+                        <div className="flex-1" />
+                        <button onClick={() => setShowCfg(!showCfg)} className="px-2 py-1 bg-gray-700 hover:bg-gray-600 rounded text-xs">⚙ Configuración</button>
+                        <button onClick={() => run({ simular: true })} disabled={st && st.running} className="px-3 py-1 bg-gray-700 hover:bg-gray-600 rounded text-sm">Simular</button>
+                        <button onClick={() => run({})} disabled={st && st.running} className={`px-4 py-1 rounded font-bold text-sm ${st && st.running ? 'bg-gray-600' : 'bg-green-600 hover:bg-green-500'}`}>{st && st.running ? 'Revisando...' : 'Buscar novedades ahora'}</button>
+                    </div>
+                    {oldBackend && (
+                        <div className="p-2 mb-2 bg-yellow-900/40 border border-yellow-500 rounded text-sm text-yellow-200 shrink-0">
+                            El servidor (la ventana negra) sigue con la versión anterior. Ciérralo, vuelve a abrir <b>run_backend.bat</b> y recarga con Ctrl+F5.
+                        </div>
+                    )}
+                    {msg && <div className={`p-2 mb-2 rounded text-sm shrink-0 flex ${msg.err ? 'bg-red-900/30 border border-red-500 text-red-300' : 'bg-green-900/20 border border-green-700/40 text-green-300'}`}><span className="flex-1 break-all">{msg.t}</span><button onClick={() => setMsg(null)} className="ml-2 text-gray-400">✕</button></div>}
+                    {st && st.running && (
+                        <div className="p-2 mb-2 bg-gray-800/60 border border-gray-700 rounded text-xs shrink-0">
+                            <div className="text-yellow-300 flex items-center gap-1"><Icon name="loader" className="w-3 h-3" />{st.progress}</div>
+                            <div className="max-h-28 overflow-y-auto text-gray-400 mt-1">{(st.lines || []).slice(-12).map((l, i) => <div key={i}>{l}</div>)}</div>
+                        </div>
+                    )}
+
+                    {showCfg && cfg && (
+                        <div className="p-3 mb-2 bg-gray-800/50 border border-gray-700 rounded text-xs shrink-0 max-h-[55%] overflow-y-auto space-y-2">
+                            <div>
+                                <div className="font-bold text-gray-300 mb-1">Fuentes (una por línea)</div>
+                                <textarea value={cfgText.fuentes} onChange={(e) => setCfgText({ ...cfgText, fuentes: e.target.value })} rows={5}
+                                    className="w-full px-2 py-1 bg-gray-900 border border-gray-600 rounded font-mono" />
+                                <div className="text-gray-500">Vale cualquier listado de itch.io terminado en <b>.xml</b> (p. ej. <code>https://itch.io/games/newest/tag-zx-spectrum.xml</code>, <code>https://itch.io/games/newest/by-AUTOR.xml</code>), la página de un juego o una web que enlace a itch.io (si es un blog con feed, como Blogger o WordPress, basta con la dirección de la portada: se lee su feed y solo los artículos de Spectrum). Para que entre en los artículos de una web: <code>https://web.com/novedades | seguir: /2026/</code>. Webs que no usan itch.io sino enlaces directos a .tap/.zip: añade <code>| directo</code> y, si hace falta, <code>| editor: Nombre</code>, <code>| idiomas: IT,EN</code> o, para MODs de juegos clásicos, <code>| mod: Autor del mod</code> (el año y editor originales se sacan de tu colección).</div>
+                            </div>
+                            <div className="grid grid-cols-2 gap-3">
+                                <div className="space-y-1">
+                                    <div className="font-bold text-gray-300">itch.io</div>
+                                    <div className="flex gap-1"><input value={cfg.itch_api_key || ''} onChange={(e) => setC('itch_api_key', e.target.value)} placeholder="Clave API (itch.io → Settings → API keys)" className="flex-1 px-2 py-1 bg-gray-900 border border-gray-600 rounded" />
+                                        <button disabled={busy} onClick={() => test('itch')} className="px-2 bg-gray-700 hover:bg-gray-600 rounded">Probar</button></div>
+                                    <div className="text-gray-500">Sin clave también funciona con juegos gratis, pero con clave es más fiable (sobre todo los de "pon tu precio").</div>
+                                    <div className="flex gap-2 items-center">
+                                        <label>Tengo la colección al día hasta (incluido) <input type="date" value={cfg.al_dia_hasta || ''} onChange={(e) => setC('al_dia_hasta', e.target.value)} className="px-1 bg-gray-900 border border-gray-600 rounded" /></label>
+                                    </div>
+                                    <div className="text-gray-500">Lo publicado o actualizado hasta ese día se apunta como "ya lo tengo" y no se descarga. Vacío = ayer.</div>
+                                    <div className="font-bold text-gray-300 pt-1">Muro de itch.io (versiones nuevas)</div>
+                                    <div className="flex gap-1"><input value={cfg.itch_cookie || ''} onChange={(e) => setC('itch_cookie', e.target.value)} placeholder="Cookie 'itchio' de tu navegador" className="flex-1 px-2 py-1 bg-gray-900 border border-gray-600 rounded" />
+                                        <button disabled={busy} onClick={() => test('muro')} className="px-2 bg-gray-700 hover:bg-gray-600 rounded">Probar</button></div>
+                                    <label className="flex items-center gap-1"><input type="checkbox" checked={!!cfg.muro_activo} onChange={(e) => setC('muro_activo', e.target.checked)} />Mirar el muro en cada revisión</label>
+                                    <div className="text-gray-500">itch.io no da el muro sin iniciar sesión: en tu navegador, con itch.io abierto y la sesión iniciada, pulsa F12 → Aplicación (o Almacenamiento) → Cookies → https://itch.io y copia el valor de <b>itchio</b>. Caduca si cierras la sesión.</div>
+                                    <div className="flex gap-2 items-center">
+                                        <label>Máx. juegos por vuelta <input type="number" value={cfg.max_juegos_por_vuelta} onChange={(e) => setC('max_juegos_por_vuelta', parseInt(e.target.value || '0', 10))} className="w-14 px-1 bg-gray-900 border border-gray-600 rounded" /></label>
+                                        <label>Carpeta de destino <input value={cfg.carpeta_destino || ''} onChange={(e) => setC('carpeta_destino', e.target.value)} placeholder="vacío = TEMP" className="w-56 px-1 bg-gray-900 border border-gray-600 rounded" /></label>
+                                        <label>Máx. MB por archivo <input type="number" value={cfg.max_mb_por_archivo} onChange={(e) => setC('max_mb_por_archivo', parseInt(e.target.value || '0', 10))} className="w-14 px-1 bg-gray-900 border border-gray-600 rounded" /></label>
+                                    </div>
+                                </div>
+                                <div className="space-y-1">
+                                    <div className="font-bold text-gray-300">Telegram</div>
+                                    <div className="flex gap-1"><input value={cfg.telegram_token || ''} onChange={(e) => setC('telegram_token', e.target.value)} placeholder="Token del bot (de @BotFather)" className="flex-1 px-2 py-1 bg-gray-900 border border-gray-600 rounded" /></div>
+                                    <div className="flex gap-1"><input value={cfg.telegram_chat_id || ''} onChange={(e) => setC('telegram_chat_id', e.target.value)} placeholder="Chat (pulsa Detectar)" className="flex-1 px-2 py-1 bg-gray-900 border border-gray-600 rounded" />
+                                        <button disabled={busy} onClick={() => test('telegram_chat')} className="px-2 bg-gray-700 hover:bg-gray-600 rounded">Detectar</button>
+                                        <button disabled={busy} onClick={() => test('telegram')} className="px-2 bg-gray-700 hover:bg-gray-600 rounded">Probar</button></div>
+                                    <label className="flex items-center gap-1"><input type="checkbox" checked={!!cfg.telegram_activo} onChange={(e) => setC('telegram_activo', e.target.checked)} />Avisar por Telegram al terminar</label>
+                                    <div className="font-bold text-gray-300 pt-1">IA (Claude)</div>
+                                    <div className="flex gap-1"><input value={cfg.anthropic_api_key || ''} onChange={(e) => setC('anthropic_api_key', e.target.value)} placeholder="Clave API de Claude (opcional)" className="flex-1 px-2 py-1 bg-gray-900 border border-gray-600 rounded" />
+                                        <button disabled={busy} onClick={() => test('ia')} className="px-2 bg-gray-700 hover:bg-gray-600 rounded">Probar</button></div>
+                                    <div className="flex gap-2 items-center">
+                                        <label className="flex items-center gap-1"><input type="checkbox" checked={!!cfg.ia_activa} onChange={(e) => setC('ia_activa', e.target.checked)} />Usarla cuando las reglas duden</label>
+                                        <input value={cfg.anthropic_modelo || ''} onChange={(e) => setC('anthropic_modelo', e.target.value)} className="w-40 px-1 bg-gray-900 border border-gray-600 rounded" title="Modelo" />
+                                    </div>
+                                </div>
+                            </div>
+                            <div>
+                                <div className="font-bold text-gray-300 mb-1">Reglas por palabras clave → carpeta (JSON)</div>
+                                <textarea value={cfgText.reglas} onChange={(e) => setCfgText({ ...cfgText, reglas: e.target.value })} rows={6}
+                                    className="w-full px-2 py-1 bg-gray-900 border border-gray-600 rounded font-mono" />
+                                <div className="text-gray-500">"si" es una expresión que se busca en el título, las etiquetas y la descripción; "carpeta" es el final de la ruta de una carpeta de FE que ya exista (en TS se usa su equivalente).</div>
+                            </div>
+                            <div className="flex gap-2 items-center">
+                                <input value={testUrl} onChange={(e) => setTestUrl(e.target.value)} placeholder="Probar con un juego: https://autor.itch.io/juego" className="flex-1 px-2 py-1 bg-gray-900 border border-gray-600 rounded" />
+                                <button onClick={() => run({ url: testUrl })} disabled={!testUrl.trim() || (st && st.running)} className="px-2 py-1 bg-purple-700 hover:bg-purple-600 rounded">Descargar este</button>
+                                <div className="flex-1" />
+                                <button onClick={saveCfg} className="px-4 py-1 bg-green-700 hover:bg-green-600 rounded font-bold">Guardar</button>
+                            </div>
+                        </div>
+                    )}
+
+                    <div className="flex-1 flex gap-3 min-h-0">
+                        <div className="w-48 shrink-0 bg-gray-800/30 rounded border border-gray-700 overflow-y-auto">
+                            <div className="px-2 py-1 text-xs text-gray-400 border-b border-gray-700">Revisiones</div>
+                            {(st && st.informes || []).length === 0 && <div className="p-2 text-xs text-gray-600">Todavía ninguna.</div>}
+                            {(st && st.informes || []).map(r => (
+                                <div key={r.id} onClick={() => loadReport(r.id)} className={`px-2 py-1 text-xs cursor-pointer border-l-4 ${r.id === repId ? 'border-green-500 bg-green-900/20' : 'border-transparent hover:bg-gray-700/40'}`}>
+                                    <div>{r.inicio}{r.simulacion ? <span className="ml-1 px-1 rounded bg-gray-600 text-[10px]">SIMULACIÓN</span> : ''}</div>
+                                    <div className="text-gray-500">{r.juegos} juegos · {r.archivos} archivos{r.base ? ` · ${r.base} ya conocidos` : ''}{r.errores ? ` · ${r.errores} err` : ''}</div>
+                                </div>
+                            ))}
+                        </div>
+                        <div className="flex-1 overflow-y-auto space-y-2 pr-1 min-w-0">
+                            {rep && (
+                                <div className="text-xs text-gray-400 flex items-center gap-2">
+                                    <span>Revisión {rep.inicio}{rep.simulacion ? ' (simulación)' : ''}: {juegos.length} juego(s) con archivos nuevos{rep.actualizados ? ` (${rep.actualizados} versiones nuevas)` : ''}, {rep.base ? `${rep.base} apuntados como ya conocidos (hasta ${rep.al_dia_hasta}), ` : ''}{(rep.omitidos || []).length} omitidos, {(rep.errores || []).length} errores</span>
+                                    <div className="flex-1" />
+                                    <button onClick={() => setShowLog(!showLog)} className="px-2 py-0.5 bg-gray-700 rounded">{showLog ? 'Ocultar' : 'Ver'} registro</button>
+                                </div>
+                            )}
+                            {rep && showLog && <pre className="text-[11px] bg-black/40 p-2 rounded max-h-60 overflow-y-auto whitespace-pre-wrap">{(rep.log || []).join('\n')}</pre>}
+                            {!rep && <div className="text-sm text-gray-500 p-6 text-center">Configura las fuentes (⚙) y pulsa <b>Buscar novedades ahora</b>. Los archivos quedan en TEMP con su nombre TOSEC; luego los mueves con la <b>Copia rápida</b>.</div>}
+                            {juegos.map((j) => (
+                                <div key={j.url} className="p-2 rounded bg-gray-800/50 border border-gray-700 text-xs">
+                                    <div className="flex items-center gap-2 mb-1">
+                                        {j.actualizacion ? <span className="px-1.5 rounded bg-orange-700 text-[10px] font-bold">VERSIÓN NUEVA</span> : <span className="px-1.5 rounded bg-green-700 text-[10px] font-bold">NUEVO</span>}
+                                        <a href={j.url} target="_blank" rel="noreferrer" className="font-bold text-sm text-white hover:underline">{j.titulo}</a>
+                                        <span className="text-gray-400">— {(j.autores || []).join(', ')} · {j.fecha || 'sin fecha'} · {j.precio}{j.ia ? ' · IA' : ''}</span>
+                                        <div className="flex-1" />
+                                        <button onClick={() => forget(j.url)} className="px-1.5 bg-gray-700 hover:bg-gray-600 rounded" title="Volver a descargarlo en la próxima revisión">↻</button>
+                                    </div>
+                                    {j.evento && <div className="text-gray-500 mb-1 italic">Muro: {j.evento}</div>}
+                                    {j.post && <div className="text-gray-500 mb-1">Visto en: <a href={j.post_url} target="_blank" rel="noreferrer" className="hover:underline">{j.post}</a></div>}
+                                    {(j.idiomas_web || j.etiquetas) && <div className="text-gray-500 mb-1">{j.idiomas_web ? `Idiomas: ${j.idiomas_web}` : ''}{j.idiomas_web && j.etiquetas ? ' · ' : ''}{j.etiquetas ? `Etiquetas: ${j.etiquetas}` : ''}</div>}
+                                    {(j.archivos || []).map((f, i) => {
+                                        const d = f.destinos || {};
+                                        const esp = d.especiales || [];
+                                        const norm = (d.normales || {}).FE || [];
+                                        return (
+                                            <div key={i} className="ml-2 mb-1.5 pl-2 border-l border-gray-600">
+                                                <div className="text-gray-500">{f.orig} → <span className="text-gray-300">{estadoTxt(f.estado)}</span>{f.en_temp_ahora === false && f.temp ? ' (ya no está en TEMP: movido)' : ''}</div>
+                                                {f.temp && f.en_temp_ahora !== false ? (
+                                                    <div className="flex gap-1 my-0.5">
+                                                        <input value={names[f.temp] ?? f.temp} onChange={(e) => setNames({ ...names, [f.temp]: e.target.value })}
+                                                            onKeyDown={(e) => { if (e.key === 'Enter') rename(f.temp); }}
+                                                            className="flex-1 min-w-0 px-1 py-0.5 bg-gray-900 border border-gray-600 rounded font-mono text-green-300" />
+                                                        {(names[f.temp] ?? f.temp) !== f.temp && <button onClick={() => rename(f.temp)} className="px-2 bg-green-700 hover:bg-green-600 rounded">Renombrar</button>}
+                                                    </div>
+                                                ) : <div className="font-mono text-green-300/70 my-0.5">{f.tosec}</div>}
+                                                {(f.dudas || []).length > 0 && <div className="text-yellow-400">⚠ {f.dudas.join('; ')}</div>}
+                                                {(d.sustituye || []).map((s, k) => <div key={k} className="text-orange-300">🔁 sustituye a {s.old} ({s.collection}: {s.dir})</div>)}
+                                                {(d.ya_tienes || []).length > 0 && <div className="text-blue-300">♻ ya lo tienes en {d.ya_tienes[0]}</div>}
+                                                {esp.map((x, k) => (
+                                                    <div key={k} className="text-cyan-300">📁 <span className={`px-1 rounded text-[10px] font-bold ${x.collection === 'FE' ? 'bg-blue-600' : 'bg-cyan-600'} text-white`}>{x.collection}</span> {x.dir} <span className="text-gray-500">— {x.reason}</span></div>
+                                                ))}
+                                                {esp.length === 0 && norm.length > 0 && <div className="text-gray-400">📁 solo destinos normales: {norm.filter(x => x.startsWith('01 AÑOS') || x.startsWith('03 HOMEBREW')).join(' · ')}</div>}
+                                            </div>
+                                        );
+                                    })}
+                                    {(j.avisos || []).map((a, k) => <div key={k} className="text-yellow-400 ml-2">⚠ {a}</div>)}
+                                    {j.extras && <div className="text-gray-500 ml-2">Extras (manuales, carátulas...): TEMP\{j.extras}</div>}
+                                </div>
+                            ))}
+                            {rep && (rep.omitidos || []).length > 0 && (
+                                <div className="p-2 rounded bg-gray-800/30 border border-gray-700 text-xs">
+                                    <div className="text-gray-400 mb-1">Omitidos</div>
+                                    {rep.omitidos.map((o, k) => (
+                                        <div key={k} className="flex items-start gap-2 py-0.5">
+                                            <span className="flex-1"><a href={o.url} target="_blank" rel="noreferrer" className="text-gray-300 hover:underline">{o.titulo}</a> <span className="text-gray-500">— {o.motivo}</span></span>
+                                            {o.url && o.url.includes('itch.io') && !/de pago|Next/.test(o.motivo) && <button onClick={() => run({ url: o.url })} disabled={st && st.running} className="shrink-0 px-2 bg-gray-700 hover:bg-gray-600 rounded" title="Lo descarga ahora sin mirar fechas ni lo ya visto">Descargar igualmente</button>}
+                                        </div>
+                                    ))}
+                                </div>
+                            )}
+                            {rep && (rep.base_lista || []).length > 0 && (
+                                <details className="p-2 rounded bg-gray-800/30 border border-gray-700 text-xs">
+                                    <summary className="text-gray-400 cursor-pointer">Apuntados como "ya lo tengo" por fecha (hasta {rep.al_dia_hasta}): {rep.base_lista.length} — pulsa para verlos</summary>
+                                    {rep.base_lista.map((o, k) => (
+                                        <div key={k} className="flex items-start gap-2 py-0.5">
+                                            <span className="flex-1"><a href={o.url} target="_blank" rel="noreferrer" className="text-gray-300 hover:underline">{o.titulo}</a> <span className="text-gray-500">— {o.fecha}</span></span>
+                                            {o.url && o.url.includes('itch.io') && <button onClick={() => run({ url: o.url })} disabled={st && st.running} className="shrink-0 px-2 bg-gray-700 hover:bg-gray-600 rounded">Descargar igualmente</button>}
+                                        </div>
+                                    ))}
+                                </details>
+                            )}
+                            {rep && (rep.errores || []).length > 0 && (
+                                <div className="p-2 rounded bg-red-900/20 border border-red-700/40 text-xs text-red-300">{rep.errores.map((e, k) => <div key={k}>{e}</div>)}</div>
+                            )}
+                        </div>
+                    </div>
+                </div>
+            );
+        }
+
+        // =====================================================================
+        // Pestaña "VTRD": novedades de vtrd.in (TR-DOS) para la colección FE.
+        // Lo nuevo queda en TEMP\VTRD\<CARPETA>\<LETRA> hasta que se pasa a la colección.
+        // =====================================================================
+        const VTRD_VERSION = 'vtrd-v1';
+
+        class VtrdBoundary extends React.Component {
+            constructor(props) { super(props); this.state = { error: null }; }
+            static getDerivedStateFromError(error) { return { error }; }
+            componentDidCatch(error, info) { console.error('[VTRD]', error, info); }
+            render() {
+                if (this.state.error) {
+                    return (
+                        <div className="p-4 bg-red-900/30 border border-red-500 rounded text-sm text-red-300">
+                            <p className="font-bold mb-2">La pestaña VTRD ha fallado al mostrar los datos.</p>
+                            <p className="mb-2 break-all">{String(this.state.error && (this.state.error.stack || this.state.error.message || this.state.error))}</p>
+                            <button onClick={() => this.setState({ error: null })} className="px-3 py-1 bg-gray-700 hover:bg-gray-600 rounded text-xs">Reintentar</button>
+                        </div>
+                    );
+                }
+                return this.props.children;
+            }
+        }
+
+        function VtrdTab() {
+            const [st, setSt] = useState(null);
+            const [oldBackend, setOldBackend] = useState(false);
+            const [cfg, setCfg] = useState(null);
+            const [showCfg, setShowCfg] = useState(false);
+            const [msg, setMsg] = useState(null);
+            const [busy, setBusy] = useState(false);
+            const [names, setNames] = useState({});
+            const [sustAll, setSustAll] = useState(false);
+
+            const post = async (url, body) => {
+                const r = await fetch(`${API_BASE}${url}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
+                return r.json();
+            };
+            const loadStatus = async () => {
+                try {
+                    const r = await fetch(`${API_BASE}/vtrd/status`);
+                    if (!r.ok) throw new Error('old');
+                    setSt(await r.json());
+                } catch (e) { setOldBackend(true); }
+            };
+            const loadCfg = async () => {
+                try { const d = await (await fetch(`${API_BASE}/vtrd/config`)).json(); if (d.success) setCfg(d.config); } catch (e) { }
+            };
+            useEffect(() => {
+                loadStatus(); loadCfg();
+                fetch(`${API_BASE}/config`).then(r => r.json()).then(c => {
+                    setOldBackend(((c && c.feature_flags) || {}).vtrd !== VTRD_VERSION);
+                }).catch(() => { });
+            }, []);
+            const wasRunning = React.useRef(false);
+            useEffect(() => {
+                if (!st) return;
+                if (wasRunning.current && !st.running) {
+                    const u = st.ultimo;
+                    if (st.error) setMsg({ err: true, t: st.error });
+                    else if (u && u.simulacion) setMsg({ err: false, t: `Simulación: ${u.nuevos.length} nuevo(s) y ${u.versiones.length} versión(es) nueva(s). No se ha descargado nada.` });
+                    else if (u) setMsg({ err: false, t: `Hecho: ${u.nuevos.length} nuevo(s), ${u.versiones.length} versión(es) nueva(s)${u.errores.length ? `, ${u.errores.length} error(es)` : ''}. ${u.aviso || ''}` });
+                }
+                wasRunning.current = !!st.running;
+                if (st.running) { const t = setTimeout(loadStatus, 1500); return () => clearTimeout(t); }
+            }, [st]);
+
+            const run = async (extra) => {
+                setMsg(null);
+                const d = await post('/vtrd/run', extra || {});
+                if (!d.success) { setMsg({ err: true, t: d.error }); return; }
+                setSt({ ...(st || {}), running: true, progress: 'Empezando...', lines: [] });
+                setTimeout(loadStatus, 800);
+            };
+            const act = async (url, body, okMsg) => {
+                setBusy(true); setMsg(null);
+                try {
+                    const d = await post(url, body);
+                    if (!d.success) setMsg({ err: true, t: d.error });
+                    else setMsg({ err: false, t: typeof okMsg === 'function' ? okMsg(d) : okMsg });
+                    await loadStatus();
+                } finally { setBusy(false); }
+            };
+            const saveCfg = async () => {
+                const d = await post('/vtrd/config', cfg);
+                if (d.success) { setCfg(d.config); setMsg({ err: false, t: 'Configuración guardada' }); }
+            };
+            const test = async () => {
+                setBusy(true); setMsg(null);
+                try { const d = await post('/vtrd/test'); setMsg({ err: !d.success, t: d.success ? d.msg : d.error }); } finally { setBusy(false); }
+            };
+            const toggleList = (k, v) => {
+                const cur = cfg[k] || [];
+                setCfg({ ...cfg, [k]: cur.includes(v) ? cur.filter(x => x !== v) : [...cur, v] });
+            };
+
+            const pend = (st && st.pendientes) || [];
+            const ult = st && st.ultimo;
+            const simList = ult && ult.simulacion ? [...(ult.nuevos || []), ...(ult.versiones || [])] : [];
+            const badge = (tipo) => tipo === 'version'
+                ? <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-orange-600">VERSIÓN NUEVA</span>
+                : <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-green-600">NUEVO</span>;
+            const sep = '\\';
+
+            return (
+                <div className="h-full flex flex-col overflow-hidden bg-black/30 border border-purple-500/30 rounded p-3">
+                    <div className="flex items-center gap-2 mb-2 shrink-0 flex-wrap">
+                        <h2 className="font-bold flex items-center gap-2"><Icon name="archive" className="w-4 h-4 text-teal-400" />VTRD (vtrd.in)</h2>
+                        <span className="text-xs text-gray-400">{st ? `Última revisión: ${st.ultima || 'nunca'} · ${st.conocidos || 0} releases conocidos` : ''}</span>
+                        {st && st.temp_dir && <span className="text-xs text-gray-400">· Lo nuevo va a <b className="text-gray-200">{st.temp_dir}</b></span>}
+                        <div className="flex-1" />
+                        <button onClick={() => setShowCfg(!showCfg)} className="px-2 py-1 bg-gray-700 hover:bg-gray-600 rounded text-xs">⚙ Configuración</button>
+                        <button onClick={test} disabled={busy || (st && st.running)} className="px-2 py-1 bg-gray-700 hover:bg-gray-600 rounded text-xs">Probar conexión</button>
+                        <button onClick={() => run({ simular: true })} disabled={st && st.running} className="px-3 py-1 bg-gray-700 hover:bg-gray-600 rounded text-sm">Simular</button>
+                        <button onClick={() => run({})} disabled={st && st.running} className={`px-4 py-1 rounded font-bold text-sm ${st && st.running ? 'bg-gray-600' : 'bg-green-600 hover:bg-green-500'}`}>{st && st.running ? 'Revisando...' : 'Buscar novedades ahora'}</button>
+                    </div>
+                    {oldBackend && (
+                        <div className="p-2 mb-2 bg-yellow-900/40 border border-yellow-500 rounded text-sm text-yellow-200 shrink-0">
+                            El servidor (la ventana negra) sigue con la versión anterior. Ciérralo, vuelve a abrir <b>run_backend.bat</b> y recarga con Ctrl+F5.
+                        </div>
+                    )}
+                    {st && st.vtrd_existe === false && (
+                        <div className="p-2 mb-2 bg-yellow-900/40 border border-yellow-500 rounded text-xs text-yellow-200 shrink-0">No encuentro la carpeta de la colección: <b>{st.vtrd_dir}</b></div>
+                    )}
+                    {msg && <div className={`p-2 mb-2 rounded text-sm shrink-0 flex ${msg.err ? 'bg-red-900/30 border border-red-500 text-red-300' : 'bg-green-900/20 border border-green-700/40 text-green-300'}`}><span className="flex-1 break-all">{msg.t}</span><button onClick={() => setMsg(null)} className="ml-2 text-gray-400">✕</button></div>}
+                    {st && st.running && (
+                        <div className="p-2 mb-2 bg-gray-800/60 border border-gray-700 rounded text-xs shrink-0">
+                            <div className="text-yellow-300 flex items-center gap-1"><Icon name="loader" className="w-3 h-3" />{st.progress}</div>
+                            <div className="max-h-28 overflow-y-auto text-gray-400 mt-1">{(st.lines || []).slice(-12).map((l, i) => <div key={i}>{l}</div>)}</div>
+                        </div>
+                    )}
+
+                    {showCfg && cfg && (
+                        <div className="p-3 mb-2 bg-gray-800/50 border border-gray-700 rounded text-xs shrink-0 space-y-2">
+                            <div className="flex flex-wrap gap-4 items-center">
+                                <label className="flex items-center gap-1"><input type="checkbox" checked={!!cfg.activo} onChange={(e) => setCfg({ ...cfg, activo: e.target.checked })} />Revisar también en la tarea programada</label>
+                                <label>como mucho una vez cada <input type="number" min="1" value={cfg.cada_horas} onChange={(e) => setCfg({ ...cfg, cada_horas: Number(e.target.value) || 24 })} className="w-14 px-1 bg-gray-900 border border-gray-600 rounded" /> horas</label>
+                                <label>Máximo de descargas por revisión <input type="number" min="1" value={cfg.max_por_vuelta} onChange={(e) => setCfg({ ...cfg, max_por_vuelta: Number(e.target.value) || 80 })} className="w-16 px-1 bg-gray-900 border border-gray-600 rounded" /></label>
+                            </div>
+                            <div className="flex flex-wrap gap-3 items-center">
+                                <span className="text-gray-300 font-bold">Vigilar:</span>
+                                {['GAMES', 'RUSSIAN', 'DEMOS', 'TRANSLATED'].map(c => <label key={c} className="flex items-center gap-1"><input type="checkbox" checked={(cfg.carpetas || []).includes(c)} onChange={() => toggleList('carpetas', c)} />{c}</label>)}
+                            </div>
+                            <div className="flex flex-wrap gap-3 items-center">
+                                <span className="text-gray-300 font-bold">No descargar los que lleven:</span>
+                                {[['[b]', 'malos [b]'], ['[old]', 'versiones viejas [old]'], ['[demo]', 'demos [demo]']].map(([v, l]) => <label key={v} className="flex items-center gap-1"><input type="checkbox" checked={(cfg.excluir || []).includes(v)} onChange={() => toggleList('excluir', v)} />{l}</label>)}
+                            </div>
+                            <div className="text-gray-500">Cada revisión lee el catálogo entero de vtrd.in (unas 30 páginas, un par de minutos) y lo compara con el de la vez anterior. El aviso por Telegram usa el mismo bot que Novedades.</div>
+                            <button onClick={saveCfg} className="px-3 py-1 bg-green-700 hover:bg-green-600 rounded">Guardar</button>
+                        </div>
+                    )}
+
+                    <div className="flex-1 overflow-y-auto space-y-2">
+                        <div className="flex items-center gap-2">
+                            <h3 className="font-bold text-sm text-gray-200">En TEMP, pendientes de revisar ({pend.length})</h3>
+                            <div className="flex-1" />
+                            {pend.length > 0 && <>
+                                {pend.some(p => p.tipo === 'version') && <label className="text-xs flex items-center gap-1 text-gray-300"><input type="checkbox" checked={sustAll} onChange={(e) => setSustAll(e.target.checked)} />sustituir las versiones anteriores</label>}
+                                <button disabled={busy} onClick={() => act('/vtrd/accept', { todos: true, sustituir: sustAll }, (d) => `Pasados a la colección: ${d.pasados}${d.errores && d.errores.length ? ` · errores: ${d.errores.join(' | ')}` : ''}`)} className="px-3 py-1 bg-green-700 hover:bg-green-600 rounded text-xs font-bold">Pasar todos a la colección</button>
+                            </>}
+                        </div>
+                        {pend.length === 0 && <div className="text-xs text-gray-500">No hay nada pendiente. {st && !st.ultima ? 'Pulsa "Buscar novedades ahora" para la primera revisión: tomará como ya descargado lo que figura en _vtrd_tools.' : ''}</div>}
+                        {pend.map((p) => (
+                            <div key={p.url} className="p-2 rounded bg-gray-800/50 border border-gray-700 text-xs space-y-1">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                    {badge(p.tipo)}
+                                    <span className="font-mono text-gray-400">{p.carpeta}{sep}{p.letra}</span>
+                                    <span className="text-gray-300">{p.titulo_web}</span>
+                                    <span className="text-gray-500">· {p.firma} · TR-DOS: {(!p.version_tr || p.version_tr.toLowerCase() === 'author') ? '-' : p.version_tr} · {p.sec ?? '?'} sect.</span>
+                                    <a href={p.url} target="_blank" rel="noreferrer" className="text-cyan-400 hover:underline">zip</a>
+                                    <span className="text-gray-600">{p.fecha}</span>
+                                </div>
+                                {(p.archivos || []).map((a) => {
+                                    const v = names[a.temp] !== undefined ? names[a.temp] : a.nombre;
+                                    return (
+                                        <div key={a.temp} className="flex items-center gap-1">
+                                            <Icon name="file" className={`w-3 h-3 ${a.existe === false ? 'text-red-400' : 'text-green-400'}`} />
+                                            <input value={v} onChange={(e) => setNames({ ...names, [a.temp]: e.target.value })} className="flex-1 px-1 py-0.5 bg-gray-900 border border-gray-700 rounded font-mono" />
+                                            {v !== a.nombre && <button disabled={busy} onClick={() => act('/vtrd/rename', { url: p.url, temp: a.temp, nuevo: v }, (d) => `Renombrado en TEMP: ${d.nuevo}`)} className="px-2 py-0.5 bg-blue-700 hover:bg-blue-600 rounded">Renombrar</button>}
+                                            {a.existe === false && <span className="text-red-400">ya no está en TEMP</span>}
+                                        </div>
+                                    );
+                                })}
+                                {p.tipo === 'version' && p.anterior && (
+                                    <div className="pl-4 text-gray-400">
+                                        {(p.anterior.archivos || []).length
+                                            ? <>Tienes ({p.anterior.sec ?? '?'} sect.): {p.anterior.archivos.map(x => <div key={x} className="font-mono text-gray-300">{x}</div>)}</>
+                                            : <>No encuentro la versión anterior en la colección ({p.anterior.base}).</>}
+                                    </div>
+                                )}
+                                <div className="flex gap-1 pt-1">
+                                    <button disabled={busy} onClick={() => act('/vtrd/accept', { url: p.url }, (d) => `Pasado a la colección: ${(d.movidos || []).join(', ')}`)} className="px-2 py-0.5 bg-green-700 hover:bg-green-600 rounded">{p.tipo === 'version' ? 'Añadir (conservar la anterior)' : 'Pasar a la colección'}</button>
+                                    {p.tipo === 'version' && p.anterior && (p.anterior.archivos || []).length > 0 && <button disabled={busy} onClick={() => act('/vtrd/accept', { url: p.url, sustituir: true }, (d) => `Sustituido. La versión anterior está en TEMP${sep}VTRD${sep}_SUSTITUIDOS`)} className="px-2 py-0.5 bg-orange-700 hover:bg-orange-600 rounded">Sustituir la anterior</button>}
+                                    <button disabled={busy} onClick={() => act('/vtrd/discard', { url: p.url }, 'Descartado (no se volverá a descargar)')} className="px-2 py-0.5 bg-gray-700 hover:bg-gray-600 rounded">Descartar</button>
+                                </div>
+                            </div>
+                        ))}
+
+                        {simList.length > 0 && (
+                            <div className="p-2 rounded bg-gray-800/30 border border-gray-700 text-xs">
+                                <div className="font-bold text-gray-300 mb-1">Última simulación ({ult.fecha}): se descargarían {simList.length}</div>
+                                {simList.map((it) => <div key={it.url} className="flex gap-2 items-center">{badge(it.tipo)}<span className="font-mono text-gray-400">{it.carpeta}{sep}{it.letra}</span><span className="text-gray-200">{it.base}</span></div>)}
+                            </div>
+                        )}
+                        {ult && (ult.errores || []).length > 0 && (
+                            <div className="p-2 rounded bg-red-900/20 border border-red-700/40 text-xs text-red-300">
+                                <div className="font-bold mb-1">Errores en la última revisión ({ult.fecha})</div>
+                                {ult.errores.map((e, k) => {
+                                    const u = e.split(': ')[0];
+                                    return <div key={k} className="flex gap-2 items-center"><span className="flex-1 break-all">{e}</span><button disabled={busy} onClick={() => act('/vtrd/forget', { url: u }, 'Se reintentará en la próxima revisión')} className="px-2 py-0.5 bg-gray-700 hover:bg-gray-600 rounded text-gray-200">Reintentar</button></div>;
+                                })}
+                            </div>
+                        )}
+                        {st && (st.historial || []).length > 0 && (
+                            <details className="text-xs text-gray-400">
+                                <summary className="cursor-pointer">Revisiones anteriores</summary>
+                                {st.historial.map((h) => <div key={h.id}>{h.fecha}: {h.nuevos} nuevos, {h.versiones} versiones nuevas, {h.errores} errores · catálogo {h.catalogo}</div>)}
+                            </details>
+                        )}
+                        {st && (st.pasados || []).length > 0 && (
+                            <details className="text-xs text-gray-400">
+                                <summary className="cursor-pointer">Últimos pasados a la colección</summary>
+                                {st.pasados.map((h, i) => <div key={i}>{h.fecha}: {(h.archivos || []).join(', ')}{(h.apartados || []).length ? ` (apartado: ${h.apartados.join(', ')})` : ''}</div>)}
+                            </details>
+                        )}
                     </div>
                 </div>
             );
@@ -629,7 +1730,7 @@
             // Update package
             const [updateStatus, setUpdateStatus] = useState({ running: false, progress: '', done: false, error: null });
             const [updateResults, setUpdateResults] = useState([]);
-            const [updateTargetCollection, setUpdateTargetCollection] = useState('TS');
+            const [updateTargetCollection, setUpdateTargetCollection] = useState('FE');
             const [updatePreview, setUpdatePreview] = useState(null);
             const [updateSelectedFiles, setUpdateSelectedFiles] = useState([]);
 
@@ -658,7 +1759,7 @@
             // Estados para TEMP (copia a FE/TS reales)
             const [tempStatus, setTempStatus] = useState({ running: false, progress: '', done: false, error: null });
             const [tempResults, setTempResults] = useState([]);
-            const [tempTargetCollection, setTempTargetCollection] = useState('TS');
+            const [tempTargetCollection, setTempTargetCollection] = useState('FE');
             const [tempPreview, setTempPreview] = useState(null);
             const [tempSelectedFiles, setTempSelectedFiles] = useState([]);
             const [browserPath, setBrowserPath] = useState([]);
@@ -1417,7 +2518,7 @@ useEffect(() => {
             const deleteSelectedFiles = async (collection) => {
                 const selected = collection === 'FE' ? selectedFilesFE : selectedFilesTS;
                 if (selected.length === 0) return;
-                if (!confirm(`¿Borrar ${selected.length} archivo(s)?`)) return;
+                if (!confirm(`¿Borrar ${selected.length} archivo(s)?\n\nIrán a la Papelera de reciclaje.`)) return;
                 
                 try {
                     const r = await fetch(`${API_BASE}/files/delete`, {
@@ -1439,7 +2540,7 @@ useEffect(() => {
             // Borrar carpeta
             const deleteFolder = async (collection, folderPath, folderName) => {
                 // Preguntar directamente si quiere borrar con todo el contenido
-                if (!confirm(`¿Borrar la carpeta "${folderName}" y TODO su contenido?\n\n⚠️ Esta acción NO se puede deshacer.`)) return;
+                if (!confirm(`¿Borrar la carpeta "${folderName}" y TODO su contenido?\n\nSe apartará a Backups\\_PAPELERA (se puede recuperar).`)) return;
                 
                 // Función para refrescar paneles después de borrar
                 const refreshPanels = () => {
@@ -1510,7 +2611,7 @@ useEffect(() => {
             
             const deleteLeftSelected = async () => {
                 if (leftSelected.length === 0) return;
-                if (!confirm(`¿Borrar ${leftSelected.length} archivo(s)?`)) return;
+                if (!confirm(`¿Borrar ${leftSelected.length} archivo(s)?\n\nIrán a la Papelera de reciclaje.`)) return;
                 try {
                     const r = await fetch(`${API_BASE}/files/delete`, { 
                         method: 'POST', 
@@ -1529,7 +2630,7 @@ useEffect(() => {
             
             const deleteRightSelected = async () => {
                 if (rightSelected.length === 0) return;
-                if (!confirm(`¿Borrar ${rightSelected.length} archivo(s)?`)) return;
+                if (!confirm(`¿Borrar ${rightSelected.length} archivo(s)?\n\nIrán a la Papelera de reciclaje.`)) return;
                 try {
                     const r = await fetch(`${API_BASE}/files/delete`, { 
                         method: 'POST', 
@@ -1730,7 +2831,7 @@ useEffect(() => {
 
 
             // TEMP
-            const deleteTempFile = async (fn) => { if (!confirm(`¿Eliminar ${fn}?`)) return; await fetch(`${API_BASE}/temp/delete`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ filename: fn, src: stageSource }) }); loadTempFiles(); setTempPreview(null); };
+            const deleteTempFile = async (fn) => { if (!confirm(`¿Eliminar ${fn}?\n\nIrá a la Papelera de reciclaje.`)) return; await fetch(`${API_BASE}/temp/delete`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ filename: fn, src: stageSource }) }); loadTempFiles(); setTempPreview(null); };
             
             const renameTempFile = async (oldPath, oldName) => {
                 const newName = prompt(`Renombrar "${oldName}":\n\nNuevo nombre:`, oldName);
@@ -2226,7 +3327,7 @@ useEffect(() => {
             
             // Borrar item en destino
             const mcDeleteInDest = async (itemPath, itemName, isFolder) => {
-                if (!confirm(`¿Eliminar ${isFolder ? 'carpeta' : 'archivo'} "${itemName}" del destino?${isFolder ? '\n\n⚠️ Se borrará TODO el contenido.' : ''}`)) return;
+                if (!confirm(`¿Eliminar ${isFolder ? 'carpeta' : 'archivo'} "${itemName}" del destino?${isFolder ? '\n\nSe apartará con TODO su contenido a Backups\\_PAPELERA (se puede recuperar).' : '\n\nIrá a la Papelera de reciclaje.'}`)) return;
                 
                 try {
                     if (isFolder) {
@@ -2298,7 +3399,7 @@ useEffect(() => {
                             <div className="flex items-center gap-2"><div className="w-7 h-7 bg-gradient-to-br from-cyan-400 to-purple-500 rounded flex items-center justify-center"><Icon name="terminal" className="w-4 h-4" /></div><span className="font-bold text-sm">ZX TOSEC Organizer</span></div>
                             <div className="flex items-center gap-3">
                                 <div className="flex gap-2 text-xs">{feStructure && <span className="text-gray-400">FE: <span className="text-blue-400">{feStructure?.total_files?.toLocaleString()}</span></span>}{tsStructure && <span className="text-gray-400">TS: <span className="text-cyan-400">{tsStructure?.total_files?.toLocaleString()}</span></span>}</div>
-                                <div className="flex gap-1">{['explorer', 'temp', 'special', 'multicopy', 'update', 'convert', 'substitute', 'compress', 'nas'].map(tab => (<button key={tab} onClick={() => { setActiveTab(tab); if (tab === 'temp' || tab === 'update' || tab === 'convert' || tab === 'substitute') loadTempFiles(); if (tab === 'nas') loadBackupFiles(); }} className={`px-2 py-1 rounded text-xs ${activeTab === tab ? 'bg-purple-600' : 'bg-gray-800 hover:bg-gray-700'}`}>{tab === 'explorer' ? 'Explorador' : tab === 'temp' ? 'Transferir' : tab === 'special' ? 'Copia rápida' : tab === 'multicopy' ? 'Multicopia' : tab === 'update' ? 'Update' : tab === 'convert' ? 'Convertir' : tab === 'substitute' ? 'Sustituir' : tab === 'compress' ? 'Comprimir' : 'Backup NAS externo'}</button>))}</div>
+                                <div className="flex gap-1">{['explorer', 'temp', 'special', 'finder', 'news', 'vtrd', 'multicopy', 'update', 'convert', 'substitute', 'compress', 'nas'].map(tab => (<button key={tab} onClick={() => { setActiveTab(tab); if (tab === 'temp' || tab === 'update' || tab === 'convert' || tab === 'substitute') loadTempFiles(); if (tab === 'nas') loadBackupFiles(); }} className={`px-2 py-1 rounded text-xs ${activeTab === tab ? 'bg-purple-600' : 'bg-gray-800 hover:bg-gray-700'}`}>{tab === 'explorer' ? 'Explorador' : tab === 'temp' ? 'Transferir' : tab === 'special' ? 'Copia rápida' : tab === 'finder' ? 'Buscador' : tab === 'news' ? 'Novedades' : tab === 'vtrd' ? 'VTRD' : tab === 'multicopy' ? 'Multicopia' : tab === 'update' ? 'Update' : tab === 'convert' ? 'Convertir' : tab === 'substitute' ? 'Sustituir' : tab === 'compress' ? 'Comprimir' : 'Backup NAS externo'}</button>))}</div>
                                 <button onClick={() => setShowSearchModal(true)} className="px-3 py-1 bg-yellow-600 hover:bg-yellow-500 rounded text-xs flex items-center gap-1"><Icon name="search" className="w-3 h-3" />Buscar</button>
                             </div>
                         </div>
@@ -2738,6 +3839,9 @@ useEffect(() => {
 
 
                         {activeTab === 'special' && <QuickBoundary><QuickTab /></QuickBoundary>}
+                        {activeTab === 'finder' && <FinderBoundary><FinderTab /></FinderBoundary>}
+                        {activeTab === 'news' && <NewsBoundary><NewsTab /></NewsBoundary>}
+                        {activeTab === 'vtrd' && <VtrdBoundary><VtrdTab /></VtrdBoundary>}
                         {activeTab === 'multicopy' && (
                             <div className="h-full flex flex-col bg-black/30 border border-purple-500/30 rounded p-3 overflow-hidden">
                                 <h2 className="font-bold mb-3 flex items-center gap-2 shrink-0"><Icon name="copy" className="w-4 h-4 text-blue-400" />Multicopia v3 - Múltiples Orígenes y Destinos</h2>

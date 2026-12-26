@@ -38,7 +38,7 @@ SPECTRUM_EXT = {
 
 TS_TYPE = {
     ".tap": "TAPs", ".tzx": "TZXs", ".z80": "Z80s", ".sna": "SNAs",
-    ".dsk": "DISCOS", ".trd": "DISCOS", ".scl": "DISCOS",
+    ".dsk": "DISCOS", ".trd": "DISCOS", ".scl": "DISCOS", ".mgt": "DISCOS",
 }
 
 DEFAULT_CONFIG: Dict[str, Any] = {
@@ -333,7 +333,7 @@ def feature_label(feat: str) -> str:
 # ---------------------------------------------------------------------------
 
 _STRUCT_RE = re.compile(
-    r"^(?:[A-Z]|123|#|\d{4}|(?:19|20)xx|\d{4}-\d{4}|TAPs?|TZXs?|Z80s?|SNAs?|DISCOS|DSKs?|TRDs?|SCLs?|OTROS|"
+    r"^(?:[A-Z]|123|#|\d{4}|(?:19|20)xx|\d{4}-\d{4}|_?(?:TAPs?|TZXs?|Z80s?|SNAs?|DISCOS|DSKs?|TRDs?|SCLs?|MGTs?|OTROS)|"
     r"\[[A-Z0-9]+\]|\[?[A-Z0-9#]{1,4}\s?-\s?[A-Z0-9#]{1,4}\]?)$",
     re.IGNORECASE,
 )
@@ -928,6 +928,12 @@ class SmartIndex:
         hit = self._ts_norm.get(_norm_path(m))
         if hit:
             return hit, "igual"
+        # Carpeta nueva dentro de una carpeta de TS repartida en rangos (p. ej. un autor nuevo)
+        if "/" in m:
+            parent, last = m.rsplit("/", 1)
+            p_ts = parent if parent in self.sem_dirs["TS"] else self._ts_norm.get(_norm_path(parent))
+            if p_ts and self._range_children("TS", p_ts):
+                return f"{p_ts}/{last}", "nueva"
         # Subir por la ruta: casar la parte común y buscar el hijo más parecido
         parts = m.split("/")
         base_parts: List[str] = []
@@ -953,6 +959,10 @@ class SmartIndex:
             if deeper:
                 base_parts = min(deeper, key=len).split("/")
                 continue
+            # Último nivel (p. ej. un autor nuevo) en una carpeta de TS repartida en rangos
+            # (AUTORES/123-F, G-O...): se creará dentro del rango que le toque.
+            if i == len(parts) - 1 and self._range_children("TS", "/".join(base_parts)):
+                return "/".join(base_parts + [seg]), "nueva"
             return None, "ninguna"
         return "/".join(base_parts), "parecida"
 
@@ -1014,6 +1024,35 @@ class SmartIndex:
                 self.sem_dirs[coll][sm] = rel_dir
             self._folders_cache = None
 
+    def _range_children(self, coll: str, parent_sem: str) -> List[str]:
+        """Subcarpetas de rango alfabético (123-F, G-O...) de una carpeta."""
+        out = []
+        for d in self.sem_all_dirs[coll].get(parent_sem, ()):
+            last = d.rsplit("/", 1)[-1]
+            if d != parent_sem and is_struct_segment(last) and parse_range(last):
+                out.append(d)
+        return sorted(out, key=lambda x: _natural(x.rsplit("/", 1)[-1]))
+
+    def new_folder_dir(self, coll: str, sem: str) -> Tuple[str, List[str]]:
+        """Ruta real para una carpeta que existe o que hay que crear. Si su carpeta madre
+        está repartida en rangos (AUTORES/123-F, G-O...), se crea dentro del que le toque."""
+        if sem in self.sem_dirs[coll]:
+            return self.sem_dirs[coll][sem], []
+        if "/" not in sem:
+            return sem, ["la carpeta no existe: se creará"]
+        parent, name = sem.rsplit("/", 1)
+        ranges = self._range_children(coll, parent)
+        if ranges:
+            key = sort_key(name)
+            pick = next((r for r in ranges if title_in_range(key, parse_range(r.rsplit("/", 1)[-1]))), ranges[-1])
+            n_sub = sum(1 for d in self.dirs.get(coll, []) if d.rsplit("/", 1)[0] == pick)
+            warns = [f"se creará la carpeta '{name}' dentro de {pick.rsplit('/', 1)[-1]}"]
+            if coll == "TS" and n_sub >= self.cfg["ts_folder_limit"]:
+                warns.append(f"{pick.rsplit('/', 1)[-1]} ya tiene {n_sub} carpetas (límite 255)")
+            return f"{pick}/{name}", warns
+        base = self.sem_dirs[coll].get(parent, parent)
+        return f"{base}/{name}", ["la carpeta no existe: se creará"]
+
     def plan_folder(self, name: str, coll: str, sem: str, fixed_dir: Optional[str], main_ext: str) -> Dict[str, Any]:
         """Copiar una carpeta entera (con su contenido) dentro de la carpeta 'sem'."""
         info = parse_name(name + (main_ext or ""))
@@ -1029,7 +1068,8 @@ class SmartIndex:
             d, w = self._place(coll, "", cands, info)
             row["warnings"] += [x for x in w if "carpeta TS" not in x]
         else:
-            d = self.sem_dirs[coll].get(sem, sem)
+            d, w = self.new_folder_dir(coll, sem)
+            row["warnings"] += w
         row["dir"] = d
         target = f"{d}/{name}" if d else name
         existing = [x for x in self.sem_all_dirs[coll].get(semantic_of(target), ()) if x.lower() == target.lower()]
@@ -1088,9 +1128,8 @@ class SmartIndex:
             d, w = self._place(coll, "", cands, info)
             row["warnings"] += w
         else:
-            d = self.sem_dirs[coll].get(sem, sem)
-            if sem not in self.sem_dirs[coll]:
-                row["warnings"].append("la carpeta no existe: se creará")
+            d, w = self.new_folder_dir(coll, sem)
+            row["warnings"] += w
         row["dir"] = d
         if coll == "TS" and self.dir_count[coll].get(d, 0) >= self.cfg["ts_folder_limit"]:
             row["warnings"].append(f"la carpeta TS ya tiene {self.dir_count[coll][d]} archivos (límite ~256)")
