@@ -52,7 +52,17 @@ echo.
 echo Subiendo a GitHub...
 rem Usa el gestor de credenciales actual de Git ("manager"); el antiguo "manager-core" ya no existe
 git -c credential.helper= -c credential.helper=manager push -u origin main
+if not errorlevel 1 goto subido
+rem Si falla, casi siempre es una credencial antigua guardada en Windows: se olvida y se reintenta
+echo.
+echo La credencial guardada no vale. La borro y lo intento otra vez:
+echo se abrira el navegador o una ventana para iniciar sesion en GitHub.
+(echo protocol=https& echo host=github.com& echo.) | git -c credential.helper= -c credential.helper=manager credential reject
+cmdkey /delete:git:https://github.com >nul 2>nul
+cmdkey /delete:git:https://luismacorral@github.com >nul 2>nul
+git -c credential.helper= -c credential.helper=manager push -u origin main
 if errorlevel 1 goto errorpush
+:subido
 echo.
 echo Listo: GitHub tiene la ultima version.
 goto fin
